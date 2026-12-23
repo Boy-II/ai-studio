@@ -14,7 +14,7 @@ const cServicePath =
   resolve(testDir, '../../../p0-analysis/analysis/src/service.ts');
 if (!existsSync(cServicePath)) {
   throw new Error(
-    `C 022d83d AnalysisService not found at ${cServicePath}; set AI_STUDIO_P0_ANALYSIS_SERVICE to the p0-analysis/analysis/src/service.ts path`
+    `C c11a790 AnalysisService not found at ${cServicePath}; set AI_STUDIO_P0_ANALYSIS_SERVICE to the p0-analysis/analysis/src/service.ts path`
   );
 }
 const { AnalysisService } = (await import(pathToFileURL(cServicePath).href)) as {
@@ -278,7 +278,7 @@ describe('analysis submissions B+C+PG+loopback stub integration', () => {
     cloudStub.setStatus(200);
   });
 
-  it('enforces single-item eligibility for all categories, third-party non-inheritance, and C 022d83d baseline', async () => {
+  it('enforces single-item eligibility for all categories, third-party non-inheritance, and C c11a790 baseline', async () => {
     const categories: Array<'personal_prompt' | 'official_skill' | 'community_skill'> = [
       'personal_prompt',
       'official_skill',

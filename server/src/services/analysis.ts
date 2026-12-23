@@ -150,18 +150,50 @@ function expectBody(rawBody: unknown): JsonObject {
   return rawBody;
 }
 
-function canonicalJson(value: unknown): string {
-  if (value === null || typeof value !== 'object') return JSON.stringify(value);
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
-  const record = value as JsonObject;
-  const keys = Object.keys(record).sort();
-  return `{${keys
-    .map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`)
-    .join(',')}}`;
+function canonicalizeValue(value: unknown): unknown {
+  if (value === null) return null;
+  if (typeof value === 'boolean' || typeof value === 'string') return value;
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value)) {
+      throw new TypeError('canonical JSON does not support non-finite numbers');
+    }
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => {
+      const normalized = canonicalizeValue(item);
+      return normalized === undefined ? null : normalized;
+    });
+  }
+  if (typeof value === 'object') {
+    const record = value as JsonObject;
+    const result: JsonObject = {};
+    for (const key of Object.keys(record).sort()) {
+      const normalized = canonicalizeValue(record[key]);
+      if (normalized !== undefined) result[key] = normalized;
+    }
+    return result;
+  }
+  return undefined;
+}
+
+/** C canonical JSON: keys recursively sorted, no whitespace, UTF-8 string. */
+export function canonicalJsonStringify(value: unknown): string {
+  const normalized = canonicalizeValue(value);
+  if (normalized === undefined) {
+    throw new TypeError('canonical JSON requires a JSON-compatible value');
+  }
+  return JSON.stringify(normalized);
+}
+
+export function computeRequestHash(payload: unknown): string {
+  return createHash('sha256')
+    .update(canonicalJsonStringify(payload), 'utf8')
+    .digest('hex');
 }
 
 function requestHash(payload: unknown): string {
-  return createHash('sha256').update(canonicalJson(payload), 'utf8').digest('hex');
+  return computeRequestHash(payload);
 }
 
 function optionalIdempotencyKey(obj: JsonObject): string | null {
@@ -1087,8 +1119,70 @@ export async function getOutputInputs(
     );
     const row = result.rows[0];
     if (!row) throw analysisError(404, 'not_found', 'model', 'Output inputs not found');
-    const data = row.result;
-    return typeof data === 'string' ? (JSON.parse(data) as JsonObject) : (data as JsonObject);
+    const parsed = row.result;
+    const data = (
+      typeof parsed === 'string' ? (JSON.parse(parsed) as JsonObject) : (parsed as JsonObject)
+    );
+    if (!isPlainObject(data)) {
+      throw new Error('ais_output_inputs returned a non-object result');
+    }
+    // A 0009 ais_output_inputs(p_model) intentionally returns the rules[] jsonb
+    // without model_scope, while B's canonical RuleRecord requires nullable
+    // model_scope (the value is present in analysis_rules_api). Enrich from the
+    // view via app SELECT, preserving A's rule order, every other field and
+    // legacy nulls; fail closed if any returned rule id is missing from the view.
+    if (data.rules !== undefined) {
+      if (!Array.isArray(data.rules)) {
+        throw new Error('ais_output_inputs returned a non-array rules field');
+      }
+      const rawRules = data.rules;
+      if (rawRules.length > 0) {
+        const ids: string[] = [];
+        for (const rule of rawRules) {
+          if (!isPlainObject(rule) || typeof rule.id !== 'string') {
+            throw new Error('ais_output_inputs returned a rule without a string id');
+          }
+          ids.push(rule.id);
+        }
+        const scopeResult = await pool.query<{ id: string; model_scope: string | null }>(
+          `SELECT id, model_scope FROM analysis_rules_api WHERE id = ANY($1::uuid[])`,
+          [ids]
+        );
+        const scopeById = new Map<string, string | null>();
+        for (const scopeRow of scopeResult.rows) {
+          if (!('model_scope' in scopeRow) || scopeRow.model_scope === undefined) {
+            throw new Error('analysis_rules_api did not return model_scope');
+          }
+          scopeById.set(
+            String(scopeRow.id),
+            scopeRow.model_scope === null ? null : String(scopeRow.model_scope)
+          );
+        }
+        const enrichedRules = rawRules.map((rule) => {
+          const rawRule = rule as JsonObject;
+          const ruleId = String(rawRule.id);
+          if (!scopeById.has(ruleId)) {
+            throw new Error(
+              `output inputs rule ${ruleId} is missing from analysis_rules_api`
+            );
+          }
+          const modelScope = scopeById.get(ruleId) ?? null;
+          const enriched: JsonObject = {};
+          let inserted = false;
+          for (const [key, value] of Object.entries(rawRule)) {
+            enriched[key] = value;
+            if (key === 'model_applicability') {
+              enriched.model_scope = modelScope;
+              inserted = true;
+            }
+          }
+          if (!inserted) enriched.model_scope = modelScope;
+          return enriched;
+        });
+        data.rules = enrichedRules;
+      }
+    }
+    return data;
   } catch (error) {
     mapAnalysisPgError(error, 'model');
   }

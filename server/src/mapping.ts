@@ -66,7 +66,7 @@ export function unpackSourceMetadata(raw: unknown): {
 
 // ---------------------------------------------------------------------------
 // sources.redistribution_evidence is `jsonb NOT NULL DEFAULT '{}'` in A.
-// Canonical shape aligns C 022d83d: { reference: non-empty string <=2000,
+// Canonical shape aligns C c11a790: { reference: non-empty string <=2000,
 // allows_redistribution: boolean } | null. `{}`/JSON null -> no evidence
 // (not_evaluated). Legacy string scalars are accepted/mapped as allowed
 // evidence for backward compatibility (legacy surface fields remain).

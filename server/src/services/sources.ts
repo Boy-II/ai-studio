@@ -345,7 +345,7 @@ export async function createSource(pool: Pool, rawBody: unknown): Promise<{
       : sanitizeSourceReference(rawSourceReference, 'source_reference');
   const authorizationConfirmed = optionalBoolean(body, 'authorization_confirmed_by_boyi', false);
   const thirdParty = optionalBoolean(body, 'third_party_auto_fetched', false);
-  // C 022d83d / F contract: third-party auto-fetched material must never inherit
+  // C c11a790 / F contract: third-party auto-fetched material must never inherit
   // or assert boyi's personal authorization confirmation. New writes with both
   // flags true are rejected with 422 before any INSERT (no silent downgrade).
   if (thirdParty && authorizationConfirmed) {

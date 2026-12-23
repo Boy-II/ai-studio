@@ -218,7 +218,7 @@ function resolveItem(
   const thirdParty = captured.third_party_auto_fetched === true;
   // B raw authorization_confirmed_by_boyi=true for third-party material must NOT
   // become C self_confirmed=true. Third-party self confirmation is always false;
-  // eligibility is derived from acquisition_mode + self_confirmed (C 022d83d).
+  // eligibility is derived from acquisition_mode + self_confirmed (C c11a790).
   if (thirdParty && captured.boyi_authorization_effective) {
     throw requestError(
       422,
