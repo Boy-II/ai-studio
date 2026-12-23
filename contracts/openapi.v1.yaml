@@ -65,9 +65,11 @@ info:
       governance rights); ai_studio_approver (NOLOGIN, never granted to app) holds approval/rollback EXECUTE and
       SELECT-only vocabulary tables (0008 rollback function is SECURITY DEFINER search_path=public, pg_temp; no
       vocabulary UPDATE/INSERT for approver; search sync trigger runs as owner SECURITY DEFINER). Migrations 0000-0008
-      are the nine formal migrations (0008 does not modify 0000-0007). R1 plain source_reference additionally allows
-      common fullwidth punctuation ，。、：；「」『』《》〈〉（）！？—…・ while URL query allowlists remain ASCII-only and
-      all credential/scheme/ASCII = ? & % < > guards remain.
+      are the nine formal migrations (0008 does not modify 0000-0007). R1/R1-B1 plain source_reference additionally
+      allows common fullwidth punctuation ，。、：；「」『』《》〈〉（）！—…・ while URL query allowlists remain ASCII-only
+      and all credential/scheme/ASCII = ? & % < > guards remain; fullwidth ？＝＆％＜＞ are rejected, scheme/credential
+      guards run on NFKC and decoded variants (rejecting javascript：/data：/file：/vbscript：/https：//, fullwidth ASCII
+      letter schemes such as ｊａｖａｓｃｒｉｐｔ:, token＝abc etc.) while original accepted strings are stored unchanged.
 
     Shared conventions:
     - All resource identifiers are server-generated UUID strings.
@@ -1496,16 +1498,22 @@ components:
             Optional reference string. Whole/non-URL references: plain references are retained only by a
             conservative positive character allowlist (Unicode letters/numbers/marks, whitespace,
             . _ - § : / # ( ) [ ], plus R1 common Traditional-Chinese fullwidth punctuation ONLY for plain
-            source_reference text: ，。、：；「」『』《》〈〉（）！？—…・; never added to URL query allowlist) and only
-            when free of query/Bearer/token/sk-like/www domain patterns. Accepted examples include
-            《原神》官方角色頁 §3, 第3集，官方網站, 「角色設定集」p.12, 作者：某某, 角色設定（初版）, Note: §3,
-            筆記 §3 / 2026 and normal Chinese references; rejected examples include token=abc, ok=1/x=1
-            (contains =), token%3Dabc, token%253Dabc, Bearer eyJ..., sk-live-..., sk-proj-..., www.h.com/?token=x,
-            X-Amz-Credential=..., a=1;ok=2, characters = ? & % < >, query/encoding/backslash/markup chars.
-            References containing credential patterns or dangerous schemes
-            (javascript:/data:/file:/ftp:/foo:/mailto:) return 400 validation_error details[].code=invalid_url.
-            URL-like http(s) values and embedded http(s) URLs are sanitized with source_url rules; embedded
-            unparseable or non-http(s) URLs are rejected 400 invalid_url. Sanitized/frozen in captured_source.
+            source_reference text: ，。、：；「」『』《》〈〉（）！—…・; never added to URL query allowlist) and only
+            when free of query/Bearer/token/sk-like/www domain patterns. R1-B1: scheme/credential guards also run
+            on NFKC and decoded variants (original accepted string is stored unchanged); plain references starting
+            with a scheme-like prefix (^[A-Za-z][A-Za-z0-9+.-]*[:：] or its NFKC form, except genuine ASCII
+            http/https URLs handled by sanitizeUrl) return 400 invalid_url, covering javascript：alert(1),
+            javascript:alert(1), data：text/html, file：///etc/passwd, vbscript：x, https：//evil.example/p？x,
+            ｊａｖａｓｃｒｉｐｔ:alert(1), Note: §3. Accepted examples: 《原神》官方角色頁 §3, 第3集，官方網站,
+            「角色設定集」p.12, 作者：某某, 角色設定（初版）, 《原神》：角色設定；「初版」！—…・（測試）,
+            筆記 §3 / 2026. Rejected examples: token=abc, token＝abc, sk-proj-abc123, Bearer eyJ..., www.h.com/?token=x,
+            角色＆設定, 角色％20設定, 角色＜設定＞, 角色＝設定, 角色？設定, 角色＞設定, ASCII = ? & % < >, ok=1/x=1,
+            a=1;ok=2, query/encoding/backslash/markup chars. References containing credential patterns or dangerous
+            schemes (javascript:/data:/file:/ftp:/vbscript:/foo:/mailto:, including fullwidth-colon/letter variants)
+            return 400 validation_error details[].code=invalid_url. URL-like ASCII http(s) values and embedded ASCII
+            http(s) URLs are sanitized with source_url rules (embedded match stops at fullwidth punctuation so
+            trailing text such as ，後續《說明》 is preserved); embedded unparseable or non-http(s) URLs are rejected
+            400 invalid_url. Sanitized/frozen in captured_source.
         authorization_confirmed_by_boyi:
           type: boolean
           default: false

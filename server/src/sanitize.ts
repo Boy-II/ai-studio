@@ -13,17 +13,23 @@ const SAFE_PARAM_VALUE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 /**
  * Conservative positive allowlist for non-URL plain source_reference text.
  * R1: allows common Traditional-Chinese fullwidth punctuation ONLY here (plain
- * source_reference, never URL query params): ，。、：；「」『』《》〈〉（）！？—…・
- * ASCII = ? & % < > and dangerous schemes remain excluded/rejected.
+ * source_reference, never URL query params): ，。、：；「」『』《》〈〉（）！—…・
+ * R1-B1: fullwidth query/meta characters ＝？＆％＜＞ and ASCII = ? & % < > are
+ * excluded/rejected; fullwidth colon/letters are scheme-checked via NFKC.
  */
 const SAFE_PLAIN_REFERENCE_PATTERN =
-  /^[\p{L}\p{N}\p{M}\s._\-§:#()\[\]/，。、：；「」『』《》〈〉（）！？—…・]+$/u;
+  /^[\p{L}\p{N}\p{M}\s._\-§:#()\[\]/，。、：；「」『』《》〈〉（）！—…・]+$/u;
 
 const ALLOWED_URL_PROTOCOLS = new Set(['http:', 'https:']);
 const WHOLE_URI_PATTERN = /^[a-zA-Z][a-zA-Z0-9+.-]*:[^\s]*$/;
-const EMBEDDED_URL_TEST = /[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\s]+/;
-const EMBEDDED_URL_GLOBAL = /[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\s]+/g;
-const DANGEROUS_SCHEME_PATTERN = /\b(?:javascript|data|file|ftp):/i;
+const SCHEME_PREFIX_PATTERN = /^[A-Za-z][A-Za-z0-9+.-]*[:：]/;
+/** Stop embedded URL matching at fullwidth punctuation so trailing text is preserved. */
+const EMBEDDED_URL_TEST =
+  /[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\s，。、：；「」『』《》〈〉（）！？—…・]+/;
+const EMBEDDED_URL_GLOBAL =
+  /[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\s，。、：；「」『』《》〈〉（）！？—…・]+/g;
+const DANGEROUS_SCHEME_PATTERN = /\b(?:javascript|data|file|ftp|vbscript)\s*:/i;
+const SCHEME_WITH_SLASHES_PATTERN = /[A-Za-z][A-Za-z0-9+.-]*\s*[:：]\s*\/\//;
 const BEARER_PATTERN = /\bBearer(?:\s+\S+)?/i;
 const TOKEN_LIKE_PATTERN =
   /(?:^|[^A-Za-z0-9])(?:sk|pk|rk|ghp|gho|xox[baprs])[-_][A-Za-z0-9_-]{2,}|eyJ[A-Za-z0-9_-]{8,}\b|[A-Fa-f0-9]{32,}/i;
@@ -46,6 +52,22 @@ function decodeRepeatedly(value: string, maxRounds = 3): string[] {
     current = decoded;
   }
   return variants;
+}
+
+/**
+ * Variants used ONLY for scheme/credential guards (never for persistence):
+ * original, URI-decoded, NFKC-normalized (fullwidth ASCII/colon -> ASCII),
+ * and decoded NFKC forms.
+ */
+function checkVariants(value: string): string[] {
+  const variants = new Set<string>();
+  for (const decoded of decodeRepeatedly(value)) {
+    variants.add(decoded);
+    const nfkc = decoded.normalize('NFKC');
+    variants.add(nfkc);
+    for (const decodedNfkc of decodeRepeatedly(nfkc)) variants.add(decodedNfkc);
+  }
+  return [...variants];
 }
 
 function isSensitiveKeyName(name: string): boolean {
@@ -86,7 +108,7 @@ function valueHasSensitiveFragment(value: string): boolean {
 }
 
 function containsCredentialInReference(reference: string): boolean {
-  for (const variant of decodeRepeatedly(reference)) {
+  for (const variant of checkVariants(reference)) {
     if (BEARER_PATTERN.test(variant)) return true;
     if (DANGEROUS_SCHEME_PATTERN.test(variant)) return true;
     if (TOKEN_LIKE_PATTERN.test(variant)) return true;
@@ -99,6 +121,10 @@ function containsCredentialInReference(reference: string): boolean {
     }
   }
   return false;
+}
+
+function containsSchemeWithSlashes(text: string): boolean {
+  return checkVariants(text).some((variant) => SCHEME_WITH_SLASHES_PATTERN.test(variant));
 }
 
 function assertAllowedHttpUrl(url: URL, field: string): void {
@@ -172,23 +198,63 @@ export function sanitizeUrl(raw: string, field: string): string {
  * - Plain non-URL references are retained only if they pass a conservative
  *   positive character allowlist (Unicode letters/numbers/marks, whitespace,
  *   . _ - § : / # ( ) [ ] plus common fullwidth punctuation
- *   ，。、：；「」『』《》〈〉（）！？—…・; no '=', '?', '&', '%', '<', '>', ASCII ';',
- *   control, quotes...) and contain no Bearer/token/sk-like credential pattern,
- *   sensitive assignment (token=, www.h.com/?token=x), or dangerous scheme;
- *   otherwise 400 invalid_url. Fullwidth punctuation is never added to the URL
- *   query-name/value allowlists.
+ *   ，。、：；「」『』《》〈〉（）！—…・; fullwidth query/meta ＝？＆％＜＞ and ASCII
+ *   = ? & % < > ; control, quotes... are rejected) and contain no
+ *   Bearer/token/sk-like credential pattern, sensitive assignment
+ *   (token=, www.h.com/?token=x), or dangerous scheme; otherwise 400 invalid_url.
+ *   Scheme-like prefixes are rejected after NFKC/decoding (fullwidth colon or
+ *   fullwidth ASCII letters such as javascript：/ｊａｖａｓｃｒｉｐｔ:/https：//...)
+ *   except genuine raw ASCII http(s) URLs handled by sanitizeUrl. The original
+ *   raw string is returned unchanged for accepted references.
  */
 export function sanitizeSourceReference(raw: string, field = 'source_reference'): string {
   const trimmed = raw.trim();
+  // Genuine ASCII whole http(s) URL (protocol enforced by sanitizeUrl).
   if (WHOLE_URI_PATTERN.test(trimmed)) {
     return sanitizeUrl(trimmed, field);
   }
+  // R1-B1: any other scheme-like plain prefix (ASCII/fullwidth colon, or
+  // fullwidth ASCII letters normalized by NFKC) is rejected fail-closed.
+  for (const variant of checkVariants(trimmed)) {
+    if (SCHEME_PREFIX_PATTERN.test(variant.trim())) {
+      invalidField(
+        field,
+        'Reference must not start with a URL scheme (use a genuine ASCII http/https URL)',
+        'invalid_url'
+      );
+    }
+  }
   if (EMBEDDED_URL_TEST.test(raw)) {
-    const sanitized = raw.replace(EMBEDDED_URL_GLOBAL, (match) => sanitizeUrl(match, field));
+    const segments: string[] = [];
+    let cursor = 0;
+    const sanitized = raw.replace(EMBEDDED_URL_GLOBAL, (match, offset: number) => {
+      segments.push(raw.slice(cursor, offset));
+      cursor = offset + match.length;
+      return sanitizeUrl(match, field);
+    });
+    segments.push(raw.slice(cursor));
     if (containsCredentialInReference(sanitized)) {
       invalidField(field, 'Reference contains credential material or invalid URL', 'invalid_url');
     }
+    for (const segment of segments) {
+      const segmentTrimmed = segment.trim();
+      if (segmentTrimmed.length === 0) continue;
+      if (
+        containsCredentialInReference(segment) ||
+        containsSchemeWithSlashes(segment) ||
+        !SAFE_PLAIN_REFERENCE_PATTERN.test(segmentTrimmed)
+      ) {
+        invalidField(
+          field,
+          'Reference around an embedded URL contains unsafe or unsupported characters',
+          'invalid_url'
+        );
+      }
+    }
     return sanitized;
+  }
+  if (containsSchemeWithSlashes(trimmed)) {
+    invalidField(field, 'Reference contains an unsupported URL scheme', 'invalid_url');
   }
   if (containsCredentialInReference(raw)) {
     invalidField(field, 'Reference contains credential material or sensitive query', 'invalid_url');

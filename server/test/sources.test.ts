@@ -268,7 +268,7 @@ describe('source preservation API', () => {
       1
     );
 
-    for (const normalRef of ['Note: §3', 'MOSS 官方海報排版說明 §14', '筆記 §3 / 2026']) {
+    for (const normalRef of ['MOSS 官方海報排版說明 §14', '筆記 §3 / 2026']) {
       const plain = await request(server.baseUrl, 'POST', '/api/v1/sources', {
         title: `N2 正常參考 ${normalRef}`,
         category: 'personal_prompt',
@@ -376,7 +376,7 @@ describe('source preservation API', () => {
       '「角色設定集」p.12',
       '作者：某某',
       '角色設定（初版）',
-      '《原神》：角色設定；「初版」！？—…・（測試）'
+      '《原神》：角色設定；「初版」！—…・（測試）'
     ];
     for (const [index, reference] of positiveReferences.entries()) {
       const title = `R1 全形標點正例 ${index}`;
@@ -436,7 +436,13 @@ describe('source preservation API', () => {
       '角色&設定',
       '角色%20設定',
       '角色<設定>',
-      '角色；token=abc'
+      '角色；token=abc',
+      '角色＝設定',
+      '角色？設定',
+      '角色＆設定',
+      '角色％20設定',
+      '角色＜設定＞',
+      '角色＞設定'
     ];
     for (const [index, reference] of badReferences.entries()) {
       const title = `R1 安全反例 ${index}`;
@@ -462,6 +468,102 @@ describe('source preservation API', () => {
       "SELECT count(*)::int AS count FROM sources WHERE title LIKE 'R1 安全反例 %'"
     );
     assert.equal(badRows.rows[0].count, 0);
+  });
+
+  it('R1-B1: NFKC/decoded scheme guards reject fullwidth-colon/letter and fullwidth-meta probes, and embedded URL match stops at fullwidth punctuation', async () => {
+    const before = await server.api.db.query(
+      `SELECT
+         (SELECT count(*)::int FROM sources) AS sources,
+         (SELECT count(*)::int FROM source_snapshots) AS snapshots`
+    );
+    const blockedReferences = [
+      'javascript：alert(1)',
+      'javascript:alert(1)',
+      'data：text/html',
+      'data:text/html',
+      'file：///etc/passwd',
+      'file:///etc/passwd',
+      'vbscript：x',
+      'vbscript:x',
+      'https：//evil.example/p？x',
+      'https：//evil.example/p',
+      'ｊａｖａｓｃｒｉｐｔ:alert(1)',
+      'ｈｔｔｐｓ：//evil.example/p',
+      'Note: §3',
+      'Note：§3',
+      'token＝abc',
+      'sk-proj-abc123',
+      '角色＆設定',
+      '角色％20設定',
+      '角色＜設定＞',
+      '角色＝設定',
+      '角色？設定',
+      '角色＞設定',
+      '角色＜設定',
+      'see https：//evil.example/p'
+    ];
+    for (const [index, reference] of blockedReferences.entries()) {
+      const title = `R1-B1 安全反例 ${index}`;
+      const response = await request(server.baseUrl, 'POST', '/api/v1/sources', {
+        title,
+        category: 'official_skill',
+        provider: '柏毅',
+        source_reference: reference,
+        raw_text: '不應寫入'
+      });
+      assert.equal(response.status, 400, `${reference}: ${response.text}`);
+      assert.equal(response.json.error.code, 'validation_error');
+      assert.equal(response.json.error.details[0].field, 'source_reference');
+      assert.equal(response.json.error.details[0].code, 'invalid_url');
+    }
+    const after = await server.api.db.query(
+      `SELECT
+         (SELECT count(*)::int FROM sources) AS sources,
+         (SELECT count(*)::int FROM source_snapshots) AS snapshots`
+    );
+    assert.deepEqual(after.rows[0], before.rows[0]);
+    const badRows = await server.api.db.query(
+      "SELECT count(*)::int AS count FROM sources WHERE title LIKE 'R1-B1 安全反例 %'"
+    );
+    assert.equal(badRows.rows[0].count, 0);
+
+    const embeddedReference = '參見 https://u:p@h/ref?token=seg-token-1&ok=1，後續《說明》';
+    const embeddedExpected = '參見 https://h/ref?ok=1，後續《說明》';
+    const embedded = await request(server.baseUrl, 'POST', '/api/v1/sources', {
+      title: 'R1-B1 內嵌 URL 全形標點邊界',
+      category: 'official_skill',
+      provider: '柏毅',
+      source_reference: embeddedReference,
+      raw_text: '內嵌 URL 邊界原文'
+    });
+    assert.equal(embedded.status, 201, embedded.text);
+    assert.equal(embedded.json.source.source_reference, embeddedExpected);
+    assert.equal(embedded.json.snapshot.captured_source.source_reference, embeddedExpected);
+    const embeddedRow = await server.api.db.query(
+      `SELECT s.source_reference AS source_ref,
+              ss.captured_source->>'source_reference' AS captured_ref
+       FROM sources s JOIN source_snapshots ss ON ss.source_id = s.id
+       WHERE s.id = $1::uuid AND ss.id = $2::uuid`,
+      [embedded.json.source.id, embedded.json.snapshot.id]
+    );
+    assert.equal(embeddedRow.rows[0].source_ref, embeddedExpected);
+    assert.equal(embeddedRow.rows[0].captured_ref, embeddedExpected);
+    const embeddedSource = await request(
+      server.baseUrl,
+      'GET',
+      `/api/v1/sources/${embedded.json.source.id}`
+    );
+    assert.equal(embeddedSource.status, 200);
+    assert.equal(embeddedSource.json.source_reference, embeddedExpected);
+    const embeddedSnapshot = await request(
+      server.baseUrl,
+      'GET',
+      `/api/v1/source_snapshots/${embedded.json.snapshot.id}`
+    );
+    assert.equal(embeddedSnapshot.status, 200);
+    assert.equal(embeddedSnapshot.json.captured_source.source_reference, embeddedExpected);
+    assert.equal(embedded.text.includes('seg-token-1'), false);
+    assert.equal(embedded.text.includes('u:p'), false);
   });
 
   it('rejects unparseable source_url or URL-like source_reference with 400 and writes nothing', async () => {
