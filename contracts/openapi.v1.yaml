@@ -1,0 +1,1423 @@
+openapi: 3.1.0
+info:
+  title: AI Studio P0 Core API
+  version: 0.1.0
+  description: |
+    AI Studio P0 first-batch core backend contract (local single-user workstation).
+
+    Shared conventions:
+    - All resource identifiers are server-generated UUID strings.
+    - All JSON field names use snake_case.
+    - All routes are versioned under /api/v1.
+    - Immutable records (source snapshots, appearance variants, costume versions) are append-only.
+      Unsupported mutating HTTP methods on their routes return 405 method_not_allowed.
+    - Scene instances may only change appearance_variant_id, costume_version_id, action, position and panel.
+      Fixed appearance belongs to the immutable appearance variant selected from the character asset.
+    - Cloud submission, LLM analysis, canvas ruler, export and final palette features are intentionally out of scope.
+servers:
+  - url: http://127.0.0.1:8787
+    description: Local workstation default
+tags:
+  - name: Health
+  - name: Sources
+  - name: Characters
+  - name: Costumes
+  - name: Scenes
+  - name: SceneInstances
+paths:
+  /api/v1/health:
+    get:
+      tags: [Health]
+      operationId: getHealth
+      summary: Health check
+      responses:
+        '200':
+          description: Service is running
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+  /api/v1/sources:
+    post:
+      tags: [Sources]
+      operationId: createSource
+      summary: Preserve a source and its first immutable source snapshot
+      description: |
+        Atomically creates a source record and snapshot_number 1 containing the exact raw_text.
+        authorization_confirmed_by_boyi defaults to false (safe default while the UI default is pending decision).
+        Third-party auto-fetched material never inherits boyi authorization: boyi_authorization_effective is false when
+        third_party_auto_fetched is true.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SourceCreateRequest'
+      responses:
+        '201':
+          description: Source and immutable snapshot created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SourceCreateResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+    get:
+      tags: [Sources]
+      operationId: listSources
+      summary: List sources
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Offset'
+        - name: category
+          in: query
+          required: false
+          schema:
+            $ref: '#/components/schemas/SourceCategory'
+      responses:
+        '200':
+          description: Source list
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SourceListResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+  /api/v1/sources/{source_id}:
+    get:
+      tags: [Sources]
+      operationId: getSource
+      summary: Get a source
+      parameters:
+        - $ref: '#/components/parameters/SourceId'
+      responses:
+        '200':
+          description: Source record
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Source'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+  /api/v1/sources/{source_id}/snapshots:
+    post:
+      tags: [Sources]
+      operationId: appendSourceSnapshot
+      summary: Append a new immutable snapshot to a source
+      parameters:
+        - $ref: '#/components/parameters/SourceId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SourceSnapshotCreateRequest'
+      responses:
+        '201':
+          description: New immutable snapshot
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SourceSnapshot'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+    get:
+      tags: [Sources]
+      operationId: listSourceSnapshots
+      summary: List immutable snapshots of a source
+      parameters:
+        - $ref: '#/components/parameters/SourceId'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Offset'
+      responses:
+        '200':
+          description: Snapshot list
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SourceSnapshotListResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /api/v1/source_snapshots/{snapshot_id}:
+    get:
+      tags: [Sources]
+      operationId: getSourceSnapshot
+      summary: Get an immutable source snapshot
+      description: Source snapshots are append-only. PATCH, PUT and DELETE return 405.
+      parameters:
+        - $ref: '#/components/parameters/SnapshotId'
+      responses:
+        '200':
+          description: Source snapshot
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SourceSnapshot'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+  /api/v1/characters:
+    post:
+      tags: [Characters]
+      operationId: createCharacter
+      summary: Create a character with its immutable baseline appearance variant v1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CharacterCreateRequest'
+      responses:
+        '201':
+          description: Character created with appearance variant v1
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Character'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+    get:
+      tags: [Characters]
+      operationId: listCharacters
+      summary: List characters with their appearance variants
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Offset'
+      responses:
+        '200':
+          description: Character list
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CharacterListResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+  /api/v1/characters/{character_id}:
+    get:
+      tags: [Characters]
+      operationId: getCharacter
+      summary: Get a character with all immutable appearance variants
+      parameters:
+        - $ref: '#/components/parameters/CharacterId'
+      responses:
+        '200':
+          description: Character record
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Character'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    patch:
+      tags: [Characters]
+      operationId: updateCharacter
+      summary: Update writable character profile fields
+      description: |
+        Only name, personality, story, worldview, relationships and default_costume_version_id are writable.
+        Fixed appearance is immutable and cannot be overwritten here; create a new appearance variant instead.
+      parameters:
+        - $ref: '#/components/parameters/CharacterId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CharacterUpdateRequest'
+      responses:
+        '200':
+          description: Updated character
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Character'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /api/v1/characters/{character_id}/appearance_variants:
+    post:
+      tags: [Characters]
+      operationId: createAppearanceVariant
+      summary: Append an immutable appearance variant (v2, v3, ...)
+      parameters:
+        - $ref: '#/components/parameters/CharacterId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AppearanceVariantCreateRequest'
+      responses:
+        '201':
+          description: Appearance variant created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AppearanceVariant'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    get:
+      tags: [Characters]
+      operationId: listAppearanceVariants
+      summary: List immutable appearance variants of a character
+      parameters:
+        - $ref: '#/components/parameters/CharacterId'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Offset'
+      responses:
+        '200':
+          description: Appearance variant list
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AppearanceVariantListResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /api/v1/appearance_variants/{variant_id}:
+    get:
+      tags: [Characters]
+      operationId: getAppearanceVariant
+      summary: Get an immutable appearance variant
+      description: Appearance variants are immutable. PATCH, PUT and DELETE return 405.
+      parameters:
+        - $ref: '#/components/parameters/VariantId'
+      responses:
+        '200':
+          description: Appearance variant
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AppearanceVariant'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+  /api/v1/costumes:
+    post:
+      tags: [Costumes]
+      operationId: createCostume
+      summary: Create an independent costume asset with version v1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CostumeCreateRequest'
+      responses:
+        '201':
+          description: Costume and version v1 created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Costume'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+    get:
+      tags: [Costumes]
+      operationId: listCostumes
+      summary: List independent costume assets with all versions
+      parameters:
+        - name: character_id
+          in: query
+          required: false
+          description: Optional filter for costumes associated with a character.
+          schema:
+            type: string
+            format: uuid
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Offset'
+      responses:
+        '200':
+          description: Costume list
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CostumeListResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+  /api/v1/costumes/{costume_id}:
+    get:
+      tags: [Costumes]
+      operationId: getCostume
+      summary: Get a costume with all versions
+      description: Costume versions are immutable. Mutating costume version records is not supported.
+      parameters:
+        - $ref: '#/components/parameters/CostumeId'
+      responses:
+        '200':
+          description: Costume
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Costume'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+  /api/v1/costumes/{costume_id}/versions:
+    post:
+      tags: [Costumes]
+      operationId: createCostumeVersion
+      summary: Append a new immutable costume version (v2, v3, ...)
+      parameters:
+        - $ref: '#/components/parameters/CostumeId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CostumeVersionCreateRequest'
+      responses:
+        '201':
+          description: Costume version created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CostumeVersion'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    get:
+      tags: [Costumes]
+      operationId: listCostumeVersions
+      summary: List all immutable versions of a costume
+      parameters:
+        - $ref: '#/components/parameters/CostumeId'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Offset'
+      responses:
+        '200':
+          description: Costume version list
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CostumeVersionListResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /api/v1/costume_versions/{version_id}:
+    get:
+      tags: [Costumes]
+      operationId: getCostumeVersion
+      summary: Get an immutable costume version
+      description: Costume versions are immutable; old versions remain retrievable. PATCH, PUT and DELETE return 405.
+      parameters:
+        - $ref: '#/components/parameters/VersionId'
+      responses:
+        '200':
+          description: Costume version
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CostumeVersion'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+  /api/v1/scenes:
+    post:
+      tags: [Scenes]
+      operationId: createScene
+      summary: Create a scene container for isolated scene instances
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SceneCreateRequest'
+      responses:
+        '201':
+          description: Scene created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Scene'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+    get:
+      tags: [Scenes]
+      operationId: listScenes
+      summary: List scenes
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Offset'
+      responses:
+        '200':
+          description: Scene list
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SceneListResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+  /api/v1/scenes/{scene_id}:
+    get:
+      tags: [Scenes]
+      operationId: getScene
+      summary: Get a scene
+      description: Scenes are created and read in this batch; other methods return 405.
+      parameters:
+        - $ref: '#/components/parameters/SceneId'
+      responses:
+        '200':
+          description: Scene
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Scene'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+  /api/v1/scenes/{scene_id}/instances:
+    post:
+      tags: [SceneInstances]
+      operationId: createSceneInstance
+      summary: Add an isolated scene instance of a character
+      description: |
+        No seven-instance limit applies; any number of instances (including 8+ of the same character) is supported.
+        If appearance_variant_id is omitted or null, the character default appearance variant (v1) is used.
+        If costume_version_id is omitted, the character default costume version is used (null if none);
+        an explicit null sets no costume. The instance can only select an immutable variant/version and set
+        action, position and panel; fixed appearance is read-only and comes from the selected variant.
+      parameters:
+        - $ref: '#/components/parameters/SceneId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SceneInstanceCreateRequest'
+      responses:
+        '201':
+          description: Scene instance created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SceneInstance'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    get:
+      tags: [SceneInstances]
+      operationId: listSceneInstances
+      summary: List instances of a scene in creation order
+      parameters:
+        - $ref: '#/components/parameters/SceneId'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Offset'
+      responses:
+        '200':
+          description: Scene instance list
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SceneInstanceListResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /api/v1/instances/{instance_id}:
+    get:
+      tags: [SceneInstances]
+      operationId: getSceneInstance
+      summary: Get one isolated scene instance with read-only resolved appearance
+      parameters:
+        - $ref: '#/components/parameters/InstanceId'
+      responses:
+        '200':
+          description: Scene instance
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SceneInstance'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    patch:
+      tags: [SceneInstances]
+      operationId: updateSceneInstance
+      summary: Update only mutable fields of one scene instance
+      description: |
+        Only appearance_variant_id, costume_version_id, action, position and panel are accepted.
+        Sending character_id, fixed_appearance, appearance_variant or other character fields is rejected with 400
+        immutable_field and never mutates the character or sibling instances. appearance_variant_id null resets to
+        the character default variant v1; costume_version_id null clears the costume.
+      parameters:
+        - $ref: '#/components/parameters/InstanceId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SceneInstanceUpdateRequest'
+      responses:
+        '200':
+          description: Updated scene instance
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SceneInstance'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    delete:
+      tags: [SceneInstances]
+      operationId: deleteSceneInstance
+      summary: Delete one scene instance without affecting sibling instances or the character
+      parameters:
+        - $ref: '#/components/parameters/InstanceId'
+      responses:
+        '204':
+          description: Scene instance deleted
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+components:
+  parameters:
+    Limit:
+      name: limit
+      in: query
+      required: false
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 500
+        default: 100
+    Offset:
+      name: offset
+      in: query
+      required: false
+      schema:
+        type: integer
+        minimum: 0
+        default: 0
+    SourceId:
+      name: source_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    SnapshotId:
+      name: snapshot_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    CharacterId:
+      name: character_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    VariantId:
+      name: variant_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    CostumeId:
+      name: costume_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    VersionId:
+      name: version_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    SceneId:
+      name: scene_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    InstanceId:
+      name: instance_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+  responses:
+    BadRequest:
+      description: Validation error or invalid JSON
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    NotFound:
+      description: Resource not found
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    MethodNotAllowed:
+      description: Method not allowed, including mutations of immutable resources
+      headers:
+        Allow:
+          schema:
+            type: string
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    PayloadTooLarge:
+      description: Request body exceeds the configured limit
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+  schemas:
+    HealthResponse:
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [ok]
+    ErrorDetail:
+      type: object
+      additionalProperties: false
+      required: [field, code, message]
+      properties:
+        field:
+          type: string
+        code:
+          type: string
+        message:
+          type: string
+    ErrorResponse:
+      type: object
+      additionalProperties: false
+      required: [error]
+      properties:
+        error:
+          type: object
+          additionalProperties: false
+          required: [code, message, details]
+          properties:
+            code:
+              type: string
+            message:
+              type: string
+            details:
+              type: array
+              items:
+                $ref: '#/components/schemas/ErrorDetail'
+    SourceCategory:
+      type: string
+      enum: [personal_prompt, official_skill, community_skill]
+    FixedAppearance:
+      type: object
+      description: Free-form fixed appearance attributes. Immutable once stored on an appearance variant.
+      minProperties: 1
+      additionalProperties:
+        type: string
+    Relationship:
+      type: object
+      additionalProperties: false
+      required: [related_character_id, related_character_name, relationship]
+      properties:
+        related_character_id:
+          type: [string, 'null']
+          format: uuid
+        related_character_name:
+          type: string
+        relationship:
+          type: string
+    AppearanceVariant:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - character_id
+        - version_number
+        - is_default
+        - label
+        - description
+        - fixed_appearance
+        - created_at
+      properties:
+        id:
+          type: string
+          format: uuid
+        character_id:
+          type: string
+          format: uuid
+        version_number:
+          type: integer
+          minimum: 1
+        is_default:
+          type: boolean
+          description: True only for the immutable baseline version v1.
+        label:
+          type: string
+        description:
+          type: string
+        fixed_appearance:
+          $ref: '#/components/schemas/FixedAppearance'
+        created_at:
+          type: string
+          format: date-time
+    AppearanceVariantCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [label, fixed_appearance]
+      properties:
+        label:
+          type: string
+        description:
+          type: [string, 'null']
+        fixed_appearance:
+          $ref: '#/components/schemas/FixedAppearance'
+    CharacterAppearanceInput:
+      type: object
+      additionalProperties: false
+      required: [label, fixed_appearance]
+      properties:
+        label:
+          type: string
+        description:
+          type: [string, 'null']
+        fixed_appearance:
+          $ref: '#/components/schemas/FixedAppearance'
+    CharacterCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [name, personality, story, worldview, appearance]
+      properties:
+        name:
+          type: string
+        personality:
+          type: string
+        story:
+          type: string
+        worldview:
+          type: string
+        relationships:
+          type: array
+          items:
+            $ref: '#/components/schemas/Relationship'
+        appearance:
+          $ref: '#/components/schemas/CharacterAppearanceInput'
+    CharacterUpdateRequest:
+      type: object
+      additionalProperties: false
+      description: At least one property is required. Fixed appearance fields are intentionally absent and rejected with 400 immutable_field.
+      minProperties: 1
+      properties:
+        name:
+          type: string
+        personality:
+          type: string
+        story:
+          type: string
+        worldview:
+          type: string
+        relationships:
+          type: array
+          items:
+            $ref: '#/components/schemas/Relationship'
+        default_costume_version_id:
+          type: [string, 'null']
+          format: uuid
+    Character:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - name
+        - personality
+        - story
+        - worldview
+        - relationships
+        - default_appearance_variant_id
+        - default_costume_version_id
+        - created_at
+        - updated_at
+        - appearance_variants
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        personality:
+          type: string
+        story:
+          type: string
+        worldview:
+          type: string
+        relationships:
+          type: array
+          items:
+            $ref: '#/components/schemas/Relationship'
+        default_appearance_variant_id:
+          type: [string, 'null']
+          format: uuid
+        default_costume_version_id:
+          type: [string, 'null']
+          format: uuid
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+        appearance_variants:
+          type: array
+          items:
+            $ref: '#/components/schemas/AppearanceVariant'
+    CharacterListResponse:
+      type: object
+      additionalProperties: false
+      required: [items, total, limit, offset]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Character'
+        total:
+          type: integer
+        limit:
+          type: integer
+        offset:
+          type: integer
+    AppearanceVariantListResponse:
+      type: object
+      additionalProperties: false
+      required: [items, total, limit, offset]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/AppearanceVariant'
+        total:
+          type: integer
+        limit:
+          type: integer
+        offset:
+          type: integer
+    CapturedSource:
+      type: object
+      additionalProperties: false
+      required:
+        - source_id
+        - title
+        - category
+        - provider
+        - source_url
+        - source_reference
+        - authorization_confirmed_by_boyi
+        - third_party_auto_fetched
+        - boyi_authorization_effective
+        - redistribution_authorization_evidence
+        - redistribution_allowed
+        - metadata
+      properties:
+        source_id:
+          type: string
+          format: uuid
+        title:
+          type: string
+        category:
+          $ref: '#/components/schemas/SourceCategory'
+        provider:
+          type: string
+        source_url:
+          type: [string, 'null']
+        source_reference:
+          type: [string, 'null']
+        authorization_confirmed_by_boyi:
+          type: boolean
+        third_party_auto_fetched:
+          type: boolean
+        boyi_authorization_effective:
+          type: boolean
+          description: True only when authorization_confirmed_by_boyi and not third_party_auto_fetched.
+        redistribution_authorization_evidence:
+          type: [string, 'null']
+        redistribution_allowed:
+          type: boolean
+          description: True only when separate redistribution authorization evidence is present.
+        metadata:
+          type: object
+    Source:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - title
+        - category
+        - provider
+        - source_url
+        - source_reference
+        - authorization_confirmed_by_boyi
+        - third_party_auto_fetched
+        - boyi_authorization_effective
+        - redistribution_authorization_evidence
+        - redistribution_allowed
+        - metadata
+        - snapshot_count
+        - created_at
+        - updated_at
+      properties:
+        id:
+          type: string
+          format: uuid
+        title:
+          type: string
+        category:
+          $ref: '#/components/schemas/SourceCategory'
+        provider:
+          type: string
+        source_url:
+          type: [string, 'null']
+        source_reference:
+          type: [string, 'null']
+        authorization_confirmed_by_boyi:
+          type: boolean
+        third_party_auto_fetched:
+          type: boolean
+        boyi_authorization_effective:
+          type: boolean
+        redistribution_authorization_evidence:
+          type: [string, 'null']
+        redistribution_allowed:
+          type: boolean
+        metadata:
+          type: object
+        snapshot_count:
+          type: integer
+          minimum: 0
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    SourceCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [title, category, provider, raw_text]
+      properties:
+        title:
+          type: string
+        category:
+          $ref: '#/components/schemas/SourceCategory'
+        provider:
+          type: string
+        source_url:
+          type: [string, 'null']
+        source_reference:
+          type: [string, 'null']
+        authorization_confirmed_by_boyi:
+          type: boolean
+          default: false
+        third_party_auto_fetched:
+          type: boolean
+          default: false
+        redistribution_authorization_evidence:
+          type: [string, 'null']
+        metadata:
+          type: object
+        raw_text:
+          type: string
+          description: Exact original text stored byte-for-byte in the first immutable snapshot.
+    SourceSnapshot:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - source_id
+        - snapshot_number
+        - raw_text
+        - content_sha256
+        - byte_length
+        - captured_source
+        - created_at
+      properties:
+        id:
+          type: string
+          format: uuid
+        source_id:
+          type: string
+          format: uuid
+        snapshot_number:
+          type: integer
+          minimum: 1
+        raw_text:
+          type: string
+        content_sha256:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+        byte_length:
+          type: integer
+          minimum: 0
+        captured_source:
+          $ref: '#/components/schemas/CapturedSource'
+        created_at:
+          type: string
+          format: date-time
+    SourceSnapshotCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [raw_text]
+      properties:
+        raw_text:
+          type: string
+    SourceCreateResponse:
+      type: object
+      additionalProperties: false
+      required: [source, snapshot]
+      properties:
+        source:
+          $ref: '#/components/schemas/Source'
+        snapshot:
+          $ref: '#/components/schemas/SourceSnapshot'
+    SourceListResponse:
+      type: object
+      additionalProperties: false
+      required: [items, total, limit, offset]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Source'
+        total:
+          type: integer
+        limit:
+          type: integer
+        offset:
+          type: integer
+    SourceSnapshotListResponse:
+      type: object
+      additionalProperties: false
+      required: [items, total, limit, offset]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/SourceSnapshot'
+        total:
+          type: integer
+        limit:
+          type: integer
+        offset:
+          type: integer
+    CostumeVersion:
+      type: object
+      additionalProperties: false
+      required: [id, costume_id, costume_name, version_number, label, description, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        costume_id:
+          type: string
+          format: uuid
+        costume_name:
+          type: string
+        version_number:
+          type: integer
+          minimum: 1
+        label:
+          type: [string, 'null']
+        description:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+    CostumeVersionCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [description]
+      properties:
+        label:
+          type: [string, 'null']
+        description:
+          type: string
+    CostumeCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [name, description]
+      properties:
+        name:
+          type: string
+        character_id:
+          type: [string, 'null']
+          format: uuid
+          description: Optional association. Associated costumes are only selectable by that character.
+        label:
+          type: [string, 'null']
+        description:
+          type: string
+    Costume:
+      type: object
+      additionalProperties: false
+      required: [id, name, character_id, latest_version, versions, created_at, updated_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        character_id:
+          type: [string, 'null']
+          format: uuid
+        latest_version:
+          $ref: '#/components/schemas/CostumeVersion'
+        versions:
+          type: array
+          items:
+            $ref: '#/components/schemas/CostumeVersion'
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    CostumeListResponse:
+      type: object
+      additionalProperties: false
+      required: [items, total, limit, offset]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Costume'
+        total:
+          type: integer
+        limit:
+          type: integer
+        offset:
+          type: integer
+    CostumeVersionListResponse:
+      type: object
+      additionalProperties: false
+      required: [items, total, limit, offset]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/CostumeVersion'
+        total:
+          type: integer
+        limit:
+          type: integer
+        offset:
+          type: integer
+    SceneCreateRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        title:
+          type: string
+          default: ''
+    Scene:
+      type: object
+      additionalProperties: false
+      required: [id, title, instance_count, created_at, updated_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        title:
+          type: string
+        instance_count:
+          type: integer
+          minimum: 0
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    SceneListResponse:
+      type: object
+      additionalProperties: false
+      required: [items, total, limit, offset]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Scene'
+        total:
+          type: integer
+        limit:
+          type: integer
+        offset:
+          type: integer
+    SceneInstanceCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [character_id]
+      properties:
+        character_id:
+          type: string
+          format: uuid
+        appearance_variant_id:
+          type: [string, 'null']
+          format: uuid
+          description: Omit or null to use the character default appearance variant v1.
+        costume_version_id:
+          type: [string, 'null']
+          format: uuid
+          description: Omit to use the character default costume version; explicit null sets no costume.
+        action:
+          type: string
+          default: ''
+        position:
+          type: string
+          default: ''
+        panel:
+          type: string
+          default: ''
+    SceneInstanceUpdateRequest:
+      type: object
+      additionalProperties: false
+      description: At least one property is required. Fixed appearance and character fields are rejected with 400 immutable_field.
+      minProperties: 1
+      properties:
+        appearance_variant_id:
+          type: [string, 'null']
+          format: uuid
+          description: Select another immutable variant of this character; null resets to the default variant v1.
+        costume_version_id:
+          type: [string, 'null']
+          format: uuid
+          description: Select another immutable costume version; null clears the costume.
+        action:
+          type: string
+        position:
+          type: string
+        panel:
+          type: string
+    SceneInstance:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - scene_id
+        - character_id
+        - character_name
+        - appearance_variant_id
+        - appearance_variant
+        - costume_version_id
+        - costume_version
+        - action
+        - position
+        - panel
+        - created_at
+        - updated_at
+      properties:
+        id:
+          type: string
+          format: uuid
+        scene_id:
+          type: string
+          format: uuid
+        character_id:
+          type: string
+          format: uuid
+        character_name:
+          type: string
+        appearance_variant_id:
+          type: string
+          format: uuid
+        appearance_variant:
+          description: Read-only resolved appearance variant including fixed_appearance. Instances cannot rewrite it.
+          allOf:
+            - $ref: '#/components/schemas/AppearanceVariant'
+        costume_version_id:
+          type: [string, 'null']
+          format: uuid
+        costume_version:
+          oneOf:
+            - $ref: '#/components/schemas/CostumeVersion'
+            - type: 'null'
+        action:
+          type: string
+        position:
+          type: string
+        panel:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    SceneInstanceListResponse:
+      type: object
+      additionalProperties: false
+      required: [items, total, limit, offset]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/SceneInstance'
+        total:
+          type: integer
+        limit:
+          type: integer
+        offset:
+          type: integer
