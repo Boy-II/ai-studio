@@ -143,6 +143,15 @@ describe('OpenAPI contract', () => {
     ]);
     const characterUpdate = document.components.schemas.CharacterUpdateRequest;
     assert.equal('fixed_appearance' in characterUpdate.properties, false);
+    const sourceCreate = document.paths['/api/v1/sources'].post;
+    assert.ok(
+      sourceCreate.responses['422'],
+      'POST /api/v1/sources must document 422 authorization_inheritance_forbidden'
+    );
+    assert.match(
+      JSON.stringify(sourceCreate),
+      /authorization_inheritance_forbidden/
+    );
   });
 
   it('live responses follow snake_case and required contract fields', async () => {

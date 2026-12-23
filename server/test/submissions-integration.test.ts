@@ -181,6 +181,33 @@ async function createBItem(
   };
 }
 
+async function insertLegacyFrozenSnapshot(
+  server: TestServer,
+  label: string,
+  source: any,
+  capturedSource: Record<string, unknown>,
+  rawText: string
+): Promise<BItem> {
+  const inserted = await server.api.db.query(
+    `INSERT INTO source_snapshots
+       (source_id, version_no, raw_title, raw_content, captured_by, metadata, captured_source)
+     VALUES (
+       $1::uuid,
+       (SELECT COALESCE(MAX(version_no), 0) + 1 FROM source_snapshots WHERE source_id = $1::uuid),
+       $2, $3, 'test', '{}'::jsonb, $4::jsonb
+     )
+     RETURNING id`,
+    [source.id, source.title, rawText, JSON.stringify(capturedSource)]
+  );
+  const snapshotResponse = await request(
+    server.baseUrl,
+    'GET',
+    `/api/v1/source_snapshots/${inserted.rows[0].id}`
+  );
+  assert.equal(snapshotResponse.status, 200, snapshotResponse.text);
+  return { label, source, snapshot: snapshotResponse.json };
+}
+
 function assertMinimalPayload(payload: any, item: BItem, endpointKind: 'local' | 'cloud', endpointLabel: string): void {
   if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) {
     assert.fail('Payload must be a JSON object');
@@ -275,17 +302,59 @@ describe('analysis submissions B+C+PG+loopback stub integration', () => {
       thirdParty: true,
       confirmed: false
     });
-    const thirdRawTrue = await createBItem(server.baseUrl, 'third-party-raw-true', {
+    // New writes reject third_party_auto_fetched=true + authorization_confirmed_by_boyi=true.
+    const forbiddenNewWrite = await request(server.baseUrl, 'POST', '/api/v1/sources', {
+      title: 'submission-forbidden-third-raw-true',
+      category: 'personal_prompt',
+      provider: 'third-party',
+      raw_text: '不得寫入',
+      authorization_confirmed_by_boyi: true,
+      third_party_auto_fetched: true
+    });
+    assert.equal(forbiddenNewWrite.status, 422, forbiddenNewWrite.text);
+    assert.equal(forbiddenNewWrite.json.error.code, 'authorization_inheritance_forbidden');
+    const forbiddenRows = await server.api.db.query(
+      "SELECT count(*)::int AS count FROM sources WHERE title = 'submission-forbidden-third-raw-true'"
+    );
+    assert.equal(forbiddenRows.rows[0].count, 0);
+
+    // Pre-existing frozen snapshot (created before the new-write 422 rule) may
+    // contain third-party raw confirmed=true with effective=false; it stays
+    // readable and sendable without ever inheriting confirmation.
+    const thirdRawTrueBase = await createBItem(server.baseUrl, 'third-party-raw-true-legacy', {
       category: 'personal_prompt',
       thirdParty: true,
-      confirmed: true,
+      confirmed: false,
       evidence: { reference: 'license-raw-true-denied', allows_redistribution: false }
     });
-    assert.equal(thirdRawTrue.source.authorization_confirmed_by_boyi, true);
+    const thirdRawTrue = await insertLegacyFrozenSnapshot(
+      server,
+      'third-party-raw-true-legacy',
+      thirdRawTrueBase.source,
+      {
+        source_id: thirdRawTrueBase.source.id,
+        title: thirdRawTrueBase.source.title,
+        category: thirdRawTrueBase.source.category,
+        provider: thirdRawTrueBase.source.provider,
+        source_url: thirdRawTrueBase.source.source_url,
+        source_reference: thirdRawTrueBase.source.source_reference,
+        authorization_confirmed_by_boyi: true,
+        third_party_auto_fetched: true,
+        boyi_authorization_effective: false,
+        redistribution_authorization_evidence: 'license-raw-true-denied',
+        redistribution_allowed: false,
+        redistribution_evidence: { reference: 'license-raw-true-denied', allows_redistribution: false },
+        redistribution_status: 'denied',
+        metadata: {}
+      },
+      'legacy frozen raw-true content'
+    );
+    assert.equal(thirdRawTrue.source.authorization_confirmed_by_boyi, false);
     assert.equal(thirdRawTrue.source.third_party_auto_fetched, true);
     assert.equal(thirdRawTrue.source.boyi_authorization_effective, false);
     assert.equal(thirdRawTrue.source.redistribution_status, 'denied');
     assert.equal(thirdRawTrue.snapshot.captured_source.authorization_confirmed_by_boyi, true);
+    assert.equal(thirdRawTrue.snapshot.captured_source.third_party_auto_fetched, true);
     assert.equal(thirdRawTrue.snapshot.captured_source.boyi_authorization_effective, false);
     assert.deepEqual(thirdRawTrue.snapshot.captured_source.redistribution_evidence, {
       reference: 'license-raw-true-denied',
@@ -396,6 +465,87 @@ describe('analysis submissions B+C+PG+loopback stub integration', () => {
       assert.equal('redistribution_evidence' in payload, false);
       cloudStub.reset();
     }
+  });
+
+  it('reads and sends legacy frozen third-party snapshots with legacy string evidence and raw confirmed=true/effective=false without inheritance', async () => {
+    const base = await createBItem(server.baseUrl, 'legacy-string-base', {
+      category: 'community_skill',
+      thirdParty: true,
+      confirmed: false,
+      evidence: { reference: 'new-evidence-denied', allows_redistribution: false }
+    });
+    const legacy = await insertLegacyFrozenSnapshot(
+      server,
+      'legacy-string-third-party-raw-true',
+      base.source,
+      {
+        source_id: base.source.id,
+        title: base.source.title,
+        category: base.source.category,
+        provider: base.source.provider,
+        source_url: base.source.source_url,
+        source_reference: base.source.source_reference,
+        authorization_confirmed_by_boyi: true,
+        third_party_auto_fetched: true,
+        boyi_authorization_effective: false,
+        redistribution_authorization_evidence: 'legacy frozen raw evidence',
+        redistribution_allowed: true,
+        metadata: {}
+      },
+      'legacy string content'
+    );
+
+    const snapshotRead = await request(
+      server.baseUrl,
+      'GET',
+      `/api/v1/source_snapshots/${legacy.snapshot.id}`
+    );
+    assert.equal(snapshotRead.status, 200, snapshotRead.text);
+    assert.equal(snapshotRead.json.captured_source.authorization_confirmed_by_boyi, true);
+    assert.equal(snapshotRead.json.captured_source.third_party_auto_fetched, true);
+    assert.equal(snapshotRead.json.captured_source.boyi_authorization_effective, false);
+    assert.equal(snapshotRead.json.captured_source.redistribution_status, 'not_evaluated');
+    assert.equal(snapshotRead.json.captured_source.redistribution_evidence, null);
+    assert.equal(snapshotRead.json.captured_source.redistribution_allowed, false);
+    assert.equal(
+      snapshotRead.json.captured_source.redistribution_authorization_evidence,
+      'legacy frozen raw evidence'
+    );
+    const sourceRead = await request(server.baseUrl, 'GET', `/api/v1/sources/${base.source.id}`);
+    assert.equal(sourceRead.status, 200, sourceRead.text);
+
+    const cEligibility = cBaselineEligibility(base.source, snapshotRead.json);
+    assert.deepEqual(cEligibility, {
+      selected_local_endpoint_send_eligible: true,
+      selected_cloud_endpoint_send_eligible: true,
+      redistribution_status: 'not_evaluated'
+    });
+    // Third-party legacy raw confirmed=true still maps to C self_confirmed=false.
+    assert.equal(legacy.source.boyi_authorization_effective, false);
+
+    const submitted = await request(server.baseUrl, 'POST', '/api/v1/analysis/submissions', {
+      endpoint_kind: 'cloud',
+      endpoint_label: 'stub-cloud',
+      items: [
+        {
+          item_id: 'legacy-string-third-party',
+          source_id: legacy.source.id,
+          snapshot_id: snapshotRead.json.id
+        }
+      ]
+    });
+    assert.equal(submitted.status, 200, submitted.text);
+    assert.equal(submitted.json.sent_count, 1);
+    assert.equal(submitted.json.blocked_count, 0);
+    assert.equal(submitted.json.failed_count, 0);
+    assert.deepEqual(submitted.json.results[0].eligibility, cEligibility);
+    assert.equal(submitted.json.results[0].status, 'sent');
+    assert.equal(cloudStub.requests.length, 1);
+    assertMinimalPayload(cloudStub.requests[0]!.body, legacy, 'cloud', 'stub-cloud');
+    const payload = cloudStub.requests[0]!.body;
+    assert.equal('authorization_confirmed_by_boyi' in payload, false);
+    assert.equal('redistribution_evidence' in payload, false);
+    assert.equal('redistribution_status' in payload, false);
   });
 
   it('mixed batch routes eligible items only, keeps unconfirmed blocked with zero calls and no fallback, and matches C baseline per item', async () => {

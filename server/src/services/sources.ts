@@ -7,7 +7,12 @@ import {
   withTransaction,
   type Queryable
 } from '../db.ts';
-import { invalidField, notFoundError, unmappableValueError } from '../errors.ts';
+import {
+  authorizationInheritanceForbiddenError,
+  invalidField,
+  notFoundError,
+  unmappableValueError
+} from '../errors.ts';
 import {
   isPlainObject,
   packRedistributionEvidence,
@@ -332,6 +337,15 @@ export async function createSource(pool: Pool, rawBody: unknown): Promise<{
     optionalNullableString(body, 'source_reference', { maxLength: 2000 }) ?? null;
   const authorizationConfirmed = optionalBoolean(body, 'authorization_confirmed_by_boyi', false);
   const thirdParty = optionalBoolean(body, 'third_party_auto_fetched', false);
+  // C 022d83d / F contract: third-party auto-fetched material must never inherit
+  // or assert boyi's personal authorization confirmation. New writes with both
+  // flags true are rejected with 422 before any INSERT (no silent downgrade).
+  if (thirdParty && authorizationConfirmed) {
+    throw authorizationInheritanceForbiddenError(
+      'authorization_confirmed_by_boyi',
+      'Third-party auto-fetched material cannot inherit personal authorization confirmation'
+    );
+  }
   const hasCanonicalEvidence = Object.prototype.hasOwnProperty.call(body, 'redistribution_evidence');
   const hasLegacyEvidence = Object.prototype.hasOwnProperty.call(
     body,

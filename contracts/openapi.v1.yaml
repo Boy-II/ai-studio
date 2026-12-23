@@ -26,6 +26,12 @@ info:
     {}/JSON null/SQL NULL/legacy JSON string/malformed values -> redistribution_evidence=null, redistribution_status=
     not_evaluated (legacy string raw text may remain in deprecated redistribution_authorization_evidence for display;
     deprecated redistribution_allowed is true only when status=="allowed"). Old frozen snapshots are not rewritten.
+    New POST /api/v1/sources writes with third_party_auto_fetched=true and authorization_confirmed_by_boyi=true
+    (or any equivalent confirmation alias if accepted) are rejected 422 authorization_inheritance_forbidden and write no
+    rows; third_party_auto_fetched=true with confirmation false/omitted remains 201 and local/cloud eligible with
+    self_confirmed/boyi_authorization_effective false. Pre-existing frozen snapshots (including third-party raw
+    confirmed=true with effective=false or legacy string evidence) remain readable and sendable using frozen
+    captured_source values, never inheriting confirmation from mutable sources.
     POST /api/v1/analysis/submissions sends only to configured loopback stubs, per eligible item, with minimal payload
     (no authorization/redistribution/metadata/credentials); blocked cloud items make zero endpoint calls with no fallback.
 
@@ -72,7 +78,13 @@ paths:
         Atomically creates a source record and snapshot_number 1 containing the exact raw_text.
         authorization_confirmed_by_boyi defaults to false (safe default while the UI default is pending decision).
         Third-party auto-fetched material never inherits boyi authorization: boyi_authorization_effective is false when
-        third_party_auto_fetched is true.
+        third_party_auto_fetched is true. New writes with third_party_auto_fetched=true AND
+        authorization_confirmed_by_boyi=true return 422 authorization_inheritance_forbidden before any INSERT, writing
+        neither source nor snapshot rows (never silently downgraded). third_party_auto_fetched=true with
+        authorization_confirmed_by_boyi=false/omitted remains 201 and local/cloud eligible with self_confirmed=false.
+        Only flat snake_case fields are accepted (no nested authorization.self_confirmed alias; unknown fields return
+        400 validation_error). There is no source PATCH/PUT/DELETE route (405 method_not_allowed); appending snapshots
+        only accepts raw_text and cannot set or inherit authorization flags.
       requestBody:
         required: true
         content:
@@ -92,6 +104,12 @@ paths:
           $ref: '#/components/responses/MethodNotAllowed'
         '413':
           $ref: '#/components/responses/PayloadTooLarge'
+        '422':
+          description: Forbidden authorization inheritance (third-party_auto_fetched=true with authorization_confirmed_by_boyi=true); no rows written
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
     get:
       tags: [Sources]
       operationId: listSources
@@ -489,6 +507,8 @@ paths:
         third-party auto-fetched material). Blocked items (e.g. unconfirmed manual to cloud) return status blocked,
         endpoint_call_attempted false, error cloud_endpoint_not_eligible, zero endpoint calls and no fallback.
         Third-party raw authorization_confirmed_by_boyi=true is never treated as self_confirmed=true.
+        Pre-existing frozen snapshots (including legacy third-party raw confirmed=true/effective=false or legacy string
+        evidence) remain readable and sendable; eligibility uses frozen captured_source values, never mutable sources.
         Endpoints must be configured as loopback http(s) stubs (AI_STUDIO_LOCAL_ENDPOINT_URL / AI_STUDIO_CLOUD_ENDPOINT_URL);
         external hosts and credentialed URLs are refused. Request credentials/secret keys are rejected with 400 invalid_credentials.
         Request-level 404 item_not_found / 409 unmappable_legacy / 422 snapshot_source_mismatch or
@@ -1179,9 +1199,11 @@ components:
         authorization_confirmed_by_boyi:
           type: boolean
           default: false
+          description: Personal confirmation flag. Combining true with third_party_auto_fetched=true returns 422 authorization_inheritance_forbidden and writes nothing (never silently downgraded).
         third_party_auto_fetched:
           type: boolean
           default: false
+          description: Third-party auto-fetched material never inherits personal confirmation; boyi_authorization_effective is always false and self_confirmed maps to false. New writes must use false/omitted for authorization_confirmed_by_boyi (true returns 422 authorization_inheritance_forbidden).
         redistribution_authorization_evidence:
           type: [string, 'null']
           description: Deprecated legacy field; non-null string new writes are rejected 400 (legacy_field_not_writable). Only null accepted as no evidence; use canonical redistribution_evidence.

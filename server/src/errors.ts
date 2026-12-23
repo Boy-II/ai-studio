@@ -50,6 +50,12 @@ export function unmappableValueError(field: string, message: string): ApiError {
   ]);
 }
 
+export function authorizationInheritanceForbiddenError(field: string, message: string): ApiError {
+  return new ApiError(422, 'authorization_inheritance_forbidden', message, [
+    validationDetail(field, 'authorization_inheritance_forbidden', message)
+  ]);
+}
+
 export function blockedUntilDbaError(field: string, message: string): ApiError {
   return new ApiError(501, 'blocked_pending_dba', message, [
     validationDetail(field, 'blocked_pending_dba', message)

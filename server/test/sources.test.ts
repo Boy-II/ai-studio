@@ -103,27 +103,117 @@ describe('source preservation API', () => {
     assert.equal(filtered.json.items.every((item: any) => item.category === 'community_skill'), true);
   });
 
-  it('never inherits boyi authorization for third-party auto-fetched material and tracks redistribution evidence', async () => {
-    const thirdParty = await request(server.baseUrl, 'POST', '/api/v1/sources', {
-      title: '第三方自動抓取來源',
+  it('rejects third-party authorization inheritance with 422 and tracks third-party false plus redistribution evidence', async () => {
+    const beforeCounts = await server.api.db.query(
+      `SELECT
+         (SELECT count(*)::int FROM sources) AS sources,
+         (SELECT count(*)::int FROM source_snapshots) AS snapshots`
+    );
+
+    const forbidden = await request(server.baseUrl, 'POST', '/api/v1/sources', {
+      title: '第三方不得繼承本人確認',
       category: 'community_skill',
       provider: '第三方網站',
       authorization_confirmed_by_boyi: true,
       third_party_auto_fetched: true,
+      raw_text: '第三方內容不得繼承授權'
+    });
+    assert.equal(forbidden.status, 422, forbidden.text);
+    assert.equal(forbidden.json.error.code, 'authorization_inheritance_forbidden');
+    assert.equal(typeof forbidden.json.error.message, 'string');
+    assert.ok(forbidden.json.error.message.length > 0);
+    assert.equal(forbidden.json.error.details[0].field, 'authorization_confirmed_by_boyi');
+    assert.equal(forbidden.json.error.details[0].code, 'authorization_inheritance_forbidden');
+    assert.equal('source' in forbidden.json, false, '422 must not return a created source');
+    assert.equal('snapshot' in forbidden.json, false, '422 must not return a created snapshot');
+    const afterCounts = await server.api.db.query(
+      `SELECT
+         (SELECT count(*)::int FROM sources) AS sources,
+         (SELECT count(*)::int FROM source_snapshots) AS snapshots`
+    );
+    assert.deepEqual(afterCounts.rows[0], beforeCounts.rows[0], '422 must write neither source nor snapshot rows');
+    const forbiddenSourceRows = await server.api.db.query(
+      "SELECT count(*)::int AS count FROM sources WHERE title = '第三方不得繼承本人確認'"
+    );
+    assert.equal(forbiddenSourceRows.rows[0].count, 0);
+
+    // Nested C-style authorization.self_confirmed is not an accepted B alias; it is
+    // rejected as an unknown field and also writes nothing.
+    const nestedAlias = await request(server.baseUrl, 'POST', '/api/v1/sources', {
+      title: '第三方巢狀別名不得繼承',
+      category: 'community_skill',
+      provider: '第三方網站',
+      third_party_auto_fetched: true,
+      authorization: { self_confirmed: true },
       raw_text: '第三方內容'
     });
-    assert.equal(thirdParty.status, 201);
-    assert.equal(thirdParty.json.source.authorization_confirmed_by_boyi, true);
+    assert.equal(nestedAlias.status, 400, nestedAlias.text);
+    assert.equal(nestedAlias.json.error.code, 'validation_error');
+    assert.equal(nestedAlias.json.error.details[0].field, 'authorization');
+    assert.equal(nestedAlias.json.error.details[0].code, 'unknown_field');
+    const aliasSourceRows = await server.api.db.query(
+      "SELECT count(*)::int AS count FROM sources WHERE title = '第三方巢狀別名不得繼承'"
+    );
+    assert.equal(aliasSourceRows.rows[0].count, 0);
+
+    const thirdParty = await request(server.baseUrl, 'POST', '/api/v1/sources', {
+      title: '第三方自動抓取來源',
+      category: 'community_skill',
+      provider: '第三方網站',
+      authorization_confirmed_by_boyi: false,
+      third_party_auto_fetched: true,
+      raw_text: '第三方內容'
+    });
+    assert.equal(thirdParty.status, 201, thirdParty.text);
+    assert.equal(thirdParty.json.source.authorization_confirmed_by_boyi, false);
     assert.equal(thirdParty.json.source.third_party_auto_fetched, true);
     assert.equal(thirdParty.json.source.boyi_authorization_effective, false);
+    assert.equal(thirdParty.json.snapshot.captured_source.authorization_confirmed_by_boyi, false);
+    assert.equal(thirdParty.json.snapshot.captured_source.third_party_auto_fetched, true);
     assert.equal(thirdParty.json.snapshot.captured_source.boyi_authorization_effective, false);
     assert.equal(thirdParty.json.source.redistribution_allowed, false);
+    assert.equal(thirdParty.json.source.redistribution_status, 'not_evaluated');
     const thirdPartyRow = await server.api.db.query(
       'SELECT provenance_type, personal_authorized FROM sources WHERE id = $1::uuid',
       [thirdParty.json.source.id]
     );
     assert.equal(thirdPartyRow.rows[0].provenance_type, 'third_party_auto_crawl');
     assert.equal(thirdPartyRow.rows[0].personal_authorized, false);
+
+    // There is no source update route, and appending a snapshot cannot set or
+    // inherit authorization flags; both paths stay fail-closed.
+    for (const method of ['PATCH', 'PUT']) {
+      const mutation = await request(
+        server.baseUrl,
+        method,
+        `/api/v1/sources/${thirdParty.json.source.id}`,
+        {
+          third_party_auto_fetched: true,
+          authorization_confirmed_by_boyi: true
+        }
+      );
+      assert.equal(mutation.status, 405, mutation.text);
+      assert.equal(mutation.json.error.code, 'method_not_allowed');
+    }
+    const snapshotMutation = await request(
+      server.baseUrl,
+      'POST',
+      `/api/v1/sources/${thirdParty.json.source.id}/snapshots`,
+      { raw_text: '下一版', authorization_confirmed_by_boyi: true }
+    );
+    assert.equal(snapshotMutation.status, 400, snapshotMutation.text);
+    assert.equal(snapshotMutation.json.error.code, 'validation_error');
+    assert.equal(snapshotMutation.json.error.details[0].field, 'authorization_confirmed_by_boyi');
+    assert.equal(snapshotMutation.json.error.details[0].code, 'unknown_field');
+    const unchangedSource = await request(
+      server.baseUrl,
+      'GET',
+      `/api/v1/sources/${thirdParty.json.source.id}`
+    );
+    assert.equal(unchangedSource.status, 200);
+    assert.equal(unchangedSource.json.snapshot_count, 1);
+    assert.equal(unchangedSource.json.authorization_confirmed_by_boyi, false);
+    assert.equal(unchangedSource.json.boyi_authorization_effective, false);
 
     const defaulted = await request(server.baseUrl, 'POST', '/api/v1/sources', {
       title: '預設未確認授權',
@@ -549,6 +639,9 @@ describe('source preservation API', () => {
     const storedBefore = oldInsert.rows[0].captured_text;
     const oldRead = await request(server.baseUrl, 'GET', `/api/v1/source_snapshots/${oldSnapshotId}`);
     assert.equal(oldRead.status, 200, oldRead.text);
+    assert.equal(oldRead.json.captured_source.authorization_confirmed_by_boyi, true);
+    assert.equal(oldRead.json.captured_source.third_party_auto_fetched, true);
+    assert.equal(oldRead.json.captured_source.boyi_authorization_effective, false);
     assert.equal(oldRead.json.captured_source.redistribution_status, 'not_evaluated');
     assert.equal(oldRead.json.captured_source.redistribution_evidence, null);
     assert.equal(oldRead.json.captured_source.redistribution_allowed, false);
