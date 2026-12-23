@@ -74,10 +74,18 @@ export async function createTestDatabase(): Promise<TestDatabase> {
 }
 
 export async function startTestServer(
-  options: { databaseConfig?: PoolConfig; maxBodyBytes?: number } = {}
+  options: {
+    databaseConfig?: PoolConfig;
+    maxBodyBytes?: number;
+    analysisEndpoints?: { local?: string; cloud?: string };
+  } = {}
 ): Promise<TestServer> {
   const databaseConfig = options.databaseConfig ?? (await createTestDatabase()).databaseConfig;
-  const api = createApi({ databaseConfig, maxBodyBytes: options.maxBodyBytes });
+  const api = createApi({
+    databaseConfig,
+    maxBodyBytes: options.maxBodyBytes,
+    analysisEndpoints: options.analysisEndpoints
+  });
   const server = createHttpServer(api);
   await new Promise<void>((resolve) => {
     server.listen(0, '127.0.0.1', () => resolve());

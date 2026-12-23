@@ -13,7 +13,9 @@ import {
   packRedistributionEvidence,
   packSourceMetadata,
   unpackRedistributionEvidence,
-  unpackSourceMetadata
+  unpackSourceMetadata,
+  type RedistributionEvidence,
+  type RedistributionStatus
 } from '../mapping.ts';
 import {
   assertOnlyKeys,
@@ -46,6 +48,8 @@ const CAPTURED_SOURCE_KEYS = [
   'boyi_authorization_effective',
   'redistribution_authorization_evidence',
   'redistribution_allowed',
+  'redistribution_evidence',
+  'redistribution_status',
   'metadata'
 ] as const;
 
@@ -91,6 +95,8 @@ export interface CapturedSource {
   boyi_authorization_effective: boolean;
   redistribution_authorization_evidence: string | null;
   redistribution_allowed: boolean;
+  redistribution_evidence: RedistributionEvidence | null;
+  redistribution_status: RedistributionStatus;
   metadata: JsonObject;
 }
 
@@ -106,6 +112,8 @@ export interface SourceResponse {
   boyi_authorization_effective: boolean;
   redistribution_authorization_evidence: string | null;
   redistribution_allowed: boolean;
+  redistribution_evidence: RedistributionEvidence | null;
+  redistribution_status: RedistributionStatus;
   metadata: JsonObject;
   snapshot_count: number;
   created_at: string;
@@ -171,7 +179,7 @@ function capturedSourceFromRow(row: SourceRow): CapturedSource {
   const storedAuth = unpackSourceMetadata(row.metadata);
   const confirmedByBoyi =
     storedAuth.authorization_confirmed_by_boyi ?? (row.personal_authorized === true);
-  const evidence = unpackRedistributionEvidence(row.redistribution_evidence);
+  const redistribution = unpackRedistributionEvidence(row.redistribution_evidence);
   return {
     source_id: row.id,
     title: row.title,
@@ -182,8 +190,10 @@ function capturedSourceFromRow(row: SourceRow): CapturedSource {
     authorization_confirmed_by_boyi: confirmedByBoyi,
     third_party_auto_fetched: thirdParty,
     boyi_authorization_effective: confirmedByBoyi && !thirdParty,
-    redistribution_authorization_evidence: evidence,
-    redistribution_allowed: typeof evidence === 'string' && evidence.trim().length > 0,
+    redistribution_authorization_evidence: redistribution.legacy_reference,
+    redistribution_allowed: redistribution.status === 'allowed',
+    redistribution_evidence: redistribution.evidence,
+    redistribution_status: redistribution.status,
     metadata: storedAuth.metadata
   };
 }
@@ -202,6 +212,8 @@ function sourceFromRow(row: SourceRow): SourceResponse {
     boyi_authorization_effective: captured.boyi_authorization_effective,
     redistribution_authorization_evidence: captured.redistribution_authorization_evidence,
     redistribution_allowed: captured.redistribution_allowed,
+    redistribution_evidence: captured.redistribution_evidence,
+    redistribution_status: captured.redistribution_status,
     metadata: captured.metadata,
     snapshot_count: Number(row.snapshot_count ?? 0),
     created_at: toIsoTimestamp(row.created_at),
@@ -274,6 +286,7 @@ export async function createSource(pool: Pool, rawBody: unknown): Promise<{
     'authorization_confirmed_by_boyi',
     'third_party_auto_fetched',
     'redistribution_authorization_evidence',
+    'redistribution_evidence',
     'metadata',
     'raw_text'
   ]);
@@ -286,8 +299,46 @@ export async function createSource(pool: Pool, rawBody: unknown): Promise<{
     optionalNullableString(body, 'source_reference', { maxLength: 2000 }) ?? null;
   const authorizationConfirmed = optionalBoolean(body, 'authorization_confirmed_by_boyi', false);
   const thirdParty = optionalBoolean(body, 'third_party_auto_fetched', false);
-  const redistributionEvidence =
-    optionalNullableString(body, 'redistribution_authorization_evidence', { maxLength: 4000 }) ?? null;
+  const hasCanonicalEvidence = Object.prototype.hasOwnProperty.call(body, 'redistribution_evidence');
+  const hasLegacyEvidence = Object.prototype.hasOwnProperty.call(
+    body,
+    'redistribution_authorization_evidence'
+  );
+  if (hasCanonicalEvidence && hasLegacyEvidence) {
+    invalidField(
+      'redistribution_evidence',
+      'Provide only one of redistribution_evidence or redistribution_authorization_evidence',
+      'conflict'
+    );
+  }
+  let redistributionEvidence: RedistributionEvidence | null = null;
+  if (hasCanonicalEvidence) {
+    const rawEvidence = body.redistribution_evidence;
+    if (rawEvidence !== null && rawEvidence !== undefined) {
+      const evidenceObject = expectObject(rawEvidence, 'redistribution_evidence');
+      assertOnlyKeys(evidenceObject, ['reference', 'allows_redistribution']);
+      const reference = requiredString(evidenceObject, 'reference', { maxLength: 2000 });
+      if (typeof evidenceObject.allows_redistribution !== 'boolean') {
+        invalidField(
+          'redistribution_evidence.allows_redistribution',
+          'Must be a boolean',
+          'invalid_type'
+        );
+      }
+      redistributionEvidence = {
+        reference,
+        allows_redistribution: evidenceObject.allows_redistribution
+      };
+    }
+  } else if (hasLegacyEvidence) {
+    const legacyEvidence =
+      optionalNullableString(body, 'redistribution_authorization_evidence', { maxLength: 2000 }) ??
+      null;
+    if (legacyEvidence !== null) {
+      // Legacy non-empty string preserved as allowed canonical evidence.
+      redistributionEvidence = { reference: legacyEvidence, allows_redistribution: true };
+    }
+  }
   const metadata = optionalObject(body, 'metadata');
 
   return withTransaction(pool, async (client) => {

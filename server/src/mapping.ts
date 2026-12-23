@@ -66,21 +66,78 @@ export function unpackSourceMetadata(raw: unknown): {
 
 // ---------------------------------------------------------------------------
 // sources.redistribution_evidence is `jsonb NOT NULL DEFAULT '{}'` in A.
-// B accepts string | null: store a JSON string scalar or JSON null. The A
-// fixture default `{}` represents "no evidence" and maps to null.
+// Canonical shape aligns C 022d83d: { reference: non-empty string <=2000,
+// allows_redistribution: boolean } | null. `{}`/JSON null -> no evidence
+// (not_evaluated). Legacy string scalars are accepted/mapped as allowed
+// evidence for backward compatibility (legacy surface fields remain).
+// Redistribution status is independent from endpoint send eligibility.
 // ---------------------------------------------------------------------------
 
-export function packRedistributionEvidence(evidence: string | null): string {
-  return JSON.stringify(evidence);
+export interface RedistributionEvidence {
+  reference: string;
+  allows_redistribution: boolean;
 }
 
-export function unpackRedistributionEvidence(raw: unknown): string | null {
-  if (raw === null || raw === undefined) return null;
-  if (typeof raw === 'string') return raw;
-  if (isPlainObject(raw) && Object.keys(raw).length === 0) return null;
+export type RedistributionStatus = 'allowed' | 'denied' | 'not_evaluated';
+
+export interface UnpackedRedistributionEvidence {
+  evidence: RedistributionEvidence | null;
+  status: RedistributionStatus;
+  legacy_reference: string | null;
+}
+
+export function packRedistributionEvidence(evidence: RedistributionEvidence | null): string {
+  return JSON.stringify(evidence ?? {});
+}
+
+export function unpackRedistributionEvidence(raw: unknown): UnpackedRedistributionEvidence {
+  if (raw === null || raw === undefined) {
+    return { evidence: null, status: 'not_evaluated', legacy_reference: null };
+  }
+  if (typeof raw === 'string') {
+    if (raw.trim().length === 0) {
+      return { evidence: null, status: 'not_evaluated', legacy_reference: null };
+    }
+    if (raw.length > 2000) {
+      throw unmappableValueError(
+        'redistribution_authorization_evidence',
+        'Legacy redistribution evidence reference exceeds 2000 characters'
+      );
+    }
+    const legacyEvidence: RedistributionEvidence = {
+      reference: raw,
+      allows_redistribution: true
+    };
+    return { evidence: legacyEvidence, status: 'allowed', legacy_reference: raw };
+  }
+  if (isPlainObject(raw)) {
+    if (Object.keys(raw).length === 0) {
+      return { evidence: null, status: 'not_evaluated', legacy_reference: null };
+    }
+    const keys = Object.keys(raw).sort();
+    if (
+      keys.length === 2 &&
+      keys[0] === 'allows_redistribution' &&
+      keys[1] === 'reference' &&
+      typeof raw.reference === 'string' &&
+      raw.reference.trim().length > 0 &&
+      raw.reference.length <= 2000 &&
+      typeof raw.allows_redistribution === 'boolean'
+    ) {
+      const evidence: RedistributionEvidence = {
+        reference: raw.reference,
+        allows_redistribution: raw.allows_redistribution
+      };
+      return {
+        evidence,
+        status: evidence.allows_redistribution ? 'allowed' : 'denied',
+        legacy_reference: evidence.reference
+      };
+    }
+  }
   throw unmappableValueError(
     'redistribution_authorization_evidence',
-    'sources.redistribution_evidence contains a non-string evidence object that cannot losslessly map to the string|null API field'
+    'sources.redistribution_evidence contains an unsupported object shape; expected {reference, allows_redistribution} or legacy string/null/{}'
   );
 }
 

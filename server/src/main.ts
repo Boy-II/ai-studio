@@ -7,8 +7,16 @@ if (!Number.isInteger(port) || port < 1 || port > 65535) {
 }
 const host = process.env.HOST ?? '127.0.0.1';
 const databaseUrl = requireDatabaseUrl(process.env.DATABASE_URL);
+const analysisEndpoints = {
+  ...(process.env.AI_STUDIO_LOCAL_ENDPOINT_URL
+    ? { local: process.env.AI_STUDIO_LOCAL_ENDPOINT_URL }
+    : {}),
+  ...(process.env.AI_STUDIO_CLOUD_ENDPOINT_URL
+    ? { cloud: process.env.AI_STUDIO_CLOUD_ENDPOINT_URL }
+    : {})
+};
 
-const api = createApi({ databaseUrl });
+const api = createApi({ databaseUrl, analysisEndpoints });
 const server = createHttpServer(api);
 
 server.listen(port, host, () => {

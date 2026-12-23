@@ -15,6 +15,13 @@ info:
     B creates a character with default_costume_version_id NULL, links the costume via character_costumes, then
     PATCHes the default; a direct characters INSERT with non-NULL default only accepts a global costume.
     Scene instance updates reject id, scene_id, character_id and created_at (updated_at is service/trigger-managed).
+    Canonical redistribution evidence aligns C 022d83d: {reference, allows_redistribution} | null;
+    redistribution_status is allowed|denied|not_evaluated ({} / null -> not_evaluated) and never changes
+    selected_local/cloud_endpoint_send_eligible (eligibility follows C 022d83d acquisition_mode + self_confirmed;
+    third-party auto-fetched is local+cloud eligible with self_confirmed=false and never inherits personal confirmation
+    or redistribution; legacy string redistribution_authorization_evidence is still accepted/returned).
+    POST /api/v1/analysis/submissions sends only to configured loopback stubs, per eligible item, with minimal payload
+    (no authorization/redistribution/metadata/credentials); blocked cloud items make zero endpoint calls with no fallback.
 
     Shared conventions:
     - All resource identifiers are server-generated UUID strings.
@@ -24,7 +31,8 @@ info:
       Unsupported mutating HTTP methods on their routes return 405 method_not_allowed.
     - Scene instances may only change appearance_variant_id, costume_version_id, action, position and panel.
       Fixed appearance belongs to the immutable appearance variant selected from the character asset.
-    - Cloud submission, LLM analysis, canvas ruler, export and final palette features are intentionally out of scope.
+    - Actual external cloud submission/LLM calls remain out of scope; only local loopback analysis submission stubs
+      are supported via POST /api/v1/analysis/submissions. Canvas ruler, export and final palette features are out of scope.
 servers:
   - url: http://127.0.0.1:8787
     description: Local workstation default
@@ -35,6 +43,7 @@ tags:
   - name: Costumes
   - name: Scenes
   - name: SceneInstances
+  - name: Analysis
 paths:
   /api/v1/health:
     get:
@@ -464,6 +473,49 @@ paths:
           $ref: '#/components/responses/NotFound'
         '405':
           $ref: '#/components/responses/MethodNotAllowed'
+  /api/v1/analysis/submissions:
+    post:
+      tags: [Analysis]
+      operationId: submitAnalysis
+      summary: Submit eligible source snapshots to a configured loopback analysis stub
+      description: |
+        Per-item eligibility follows C 022d83d (local always eligible; cloud eligible for confirmed manual or
+        third-party auto-fetched material). Blocked items (e.g. unconfirmed manual to cloud) return status blocked,
+        endpoint_call_attempted false, error cloud_endpoint_not_eligible, zero endpoint calls and no fallback.
+        Third-party raw authorization_confirmed_by_boyi=true is never treated as self_confirmed=true.
+        Endpoints must be configured as loopback http(s) stubs (AI_STUDIO_LOCAL_ENDPOINT_URL / AI_STUDIO_CLOUD_ENDPOINT_URL);
+        external hosts and credentialed URLs are refused. Request credentials/secret keys are rejected with 400 invalid_credentials.
+        Request-level 404 item_not_found / 409 unmappable_legacy / 422 snapshot_source_mismatch or
+        authorization_inheritance_forbidden are validated before any endpoint call. No persistent submission audit row is created.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AnalysisSubmissionRequest'
+      responses:
+        '200':
+          description: Per-item submission results
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AnalysisSubmissionResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Legacy/unmappable source or snapshot
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '422':
+          description: Snapshot/source mismatch or forbidden authorization inheritance
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
   /api/v1/scenes:
     post:
       tags: [Scenes]
@@ -968,6 +1020,20 @@ components:
           type: integer
         offset:
           type: integer
+    RedistributionEvidence:
+      type: object
+      additionalProperties: false
+      required: [reference, allows_redistribution]
+      properties:
+        reference:
+          type: string
+          minLength: 1
+          maxLength: 2000
+        allows_redistribution:
+          type: boolean
+    RedistributionStatus:
+      type: string
+      enum: [allowed, denied, not_evaluated]
     CapturedSource:
       type: object
       additionalProperties: false
@@ -983,6 +1049,8 @@ components:
         - boyi_authorization_effective
         - redistribution_authorization_evidence
         - redistribution_allowed
+        - redistribution_evidence
+        - redistribution_status
         - metadata
       properties:
         source_id:
@@ -1007,9 +1075,17 @@ components:
           description: True only when authorization_confirmed_by_boyi and not third_party_auto_fetched.
         redistribution_authorization_evidence:
           type: [string, 'null']
+          description: Legacy string alias of redistribution_evidence.reference; null for no evidence.
         redistribution_allowed:
           type: boolean
-          description: True only when separate redistribution authorization evidence is present.
+          description: True only when redistribution_status is allowed; explicitly false for denied and not_evaluated.
+        redistribution_evidence:
+          oneOf:
+            - $ref: '#/components/schemas/RedistributionEvidence'
+            - type: 'null'
+        redistribution_status:
+          $ref: '#/components/schemas/RedistributionStatus'
+          description: Derived only from separate evidence; never inherited from personal confirmation and never affects endpoint send eligibility.
         metadata:
           type: object
     Source:
@@ -1027,6 +1103,8 @@ components:
         - boyi_authorization_effective
         - redistribution_authorization_evidence
         - redistribution_allowed
+        - redistribution_evidence
+        - redistribution_status
         - metadata
         - snapshot_count
         - created_at
@@ -1053,8 +1131,17 @@ components:
           type: boolean
         redistribution_authorization_evidence:
           type: [string, 'null']
+          description: Legacy string alias of redistribution_evidence.reference; null for no evidence.
         redistribution_allowed:
           type: boolean
+          description: True only when redistribution_status is allowed; explicitly false for denied and not_evaluated.
+        redistribution_evidence:
+          oneOf:
+            - $ref: '#/components/schemas/RedistributionEvidence'
+            - type: 'null'
+        redistribution_status:
+          $ref: '#/components/schemas/RedistributionStatus'
+          description: Derived only from separate evidence; never inherited from personal confirmation and never affects endpoint send eligibility.
         metadata:
           type: object
         snapshot_count:
@@ -1089,6 +1176,12 @@ components:
           default: false
         redistribution_authorization_evidence:
           type: [string, 'null']
+          description: Legacy string input compatibility (non-empty string maps to allowed evidence with reference=string); use redistribution_evidence for canonical shape. Provide only one of the two.
+        redistribution_evidence:
+          oneOf:
+            - $ref: '#/components/schemas/RedistributionEvidence'
+            - type: 'null'
+          description: Canonical C-aligned evidence object, or null for not_evaluated. Independent from authorization_confirmed_by_boyi and endpoint eligibility.
         metadata:
           type: object
         raw_text:
@@ -1279,6 +1372,110 @@ components:
           type: integer
         offset:
           type: integer
+    AnalysisSubmissionItemRequest:
+      type: object
+      additionalProperties: false
+      required: [source_id, snapshot_id]
+      properties:
+        item_id:
+          type: string
+          description: Optional caller correlation id; server-generated UUID when omitted; must be unique in the request.
+        source_id:
+          type: string
+          format: uuid
+        snapshot_id:
+          type: string
+          format: uuid
+    AnalysisSubmissionRequest:
+      type: object
+      additionalProperties: false
+      required: [endpoint_kind, endpoint_label, items]
+      properties:
+        endpoint_kind:
+          type: string
+          enum: [local, cloud]
+        endpoint_label:
+          type: string
+          minLength: 1
+          maxLength: 500
+        items:
+          type: array
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/AnalysisSubmissionItemRequest'
+    AnalysisSubmissionEligibility:
+      type: object
+      additionalProperties: false
+      required:
+        - selected_local_endpoint_send_eligible
+        - selected_cloud_endpoint_send_eligible
+        - redistribution_status
+      properties:
+        selected_local_endpoint_send_eligible:
+          type: boolean
+        selected_cloud_endpoint_send_eligible:
+          type: boolean
+        redistribution_status:
+          $ref: '#/components/schemas/RedistributionStatus'
+    AnalysisSubmissionResult:
+      type: object
+      additionalProperties: false
+      required:
+        - item_id
+        - source_id
+        - snapshot_id
+        - status
+        - endpoint_call_attempted
+        - eligibility
+        - error
+      properties:
+        item_id:
+          type: string
+        source_id:
+          type: string
+          format: uuid
+        snapshot_id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum: [sent, blocked, failed]
+        endpoint_call_attempted:
+          type: boolean
+        eligibility:
+          $ref: '#/components/schemas/AnalysisSubmissionEligibility'
+        error:
+          type: [string, 'null']
+    AnalysisSubmissionResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - submission_id
+        - endpoint_kind
+        - sent_count
+        - blocked_count
+        - failed_count
+        - results
+      properties:
+        submission_id:
+          type: string
+          format: uuid
+        endpoint_kind:
+          type: string
+          enum: [local, cloud]
+        sent_count:
+          type: integer
+          minimum: 0
+        blocked_count:
+          type: integer
+          minimum: 0
+        failed_count:
+          type: integer
+          minimum: 0
+        results:
+          type: array
+          items:
+            $ref: '#/components/schemas/AnalysisSubmissionResult'
     SceneCreateRequest:
       type: object
       additionalProperties: false

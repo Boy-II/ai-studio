@@ -29,6 +29,11 @@ import {
   listCostumeVersions
 } from './services/costumes.ts';
 import {
+  assertLoopbackEndpointUrl,
+  submitAnalysis,
+  type AnalysisEndpointConfig
+} from './services/submissions.ts';
+import {
   createScene,
   createSceneInstance,
   deleteSceneInstance,
@@ -53,9 +58,17 @@ export interface CreateApiOptions {
   databaseConfig?: PoolConfig;
   pool?: Pool;
   maxBodyBytes?: number;
+  analysisEndpoints?: AnalysisEndpointConfig;
 }
 
 export function createApi(options: CreateApiOptions = {}): ApiApp {
+  const analysisEndpoints: AnalysisEndpointConfig = {};
+  if (options.analysisEndpoints?.local) {
+    analysisEndpoints.local = assertLoopbackEndpointUrl(options.analysisEndpoints.local, 'local');
+  }
+  if (options.analysisEndpoints?.cloud) {
+    analysisEndpoints.cloud = assertLoopbackEndpointUrl(options.analysisEndpoints.cloud, 'cloud');
+  }
   let pool: Pool;
   if (options.pool) {
     pool = options.pool;
@@ -146,6 +159,10 @@ export function createApi(options: CreateApiOptions = {}): ApiApp {
   router.add('GET', '/api/v1/costume_versions/{version_id}', async ({ res, params }) => {
     const versionId = validateUuidPathParam(params.version_id as string, 'version_id');
     sendJson(res, 200, await getCostumeVersion(pool, versionId));
+  });
+
+  router.add('POST', '/api/v1/analysis/submissions', async ({ res, body }) => {
+    sendJson(res, 200, await submitAnalysis(pool, body, analysisEndpoints));
   });
 
   router.add('POST', '/api/v1/scenes', async ({ res, body }) => {

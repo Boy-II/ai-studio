@@ -286,6 +286,95 @@ describe('source preservation API', () => {
     assert.notEqual(computed.rows[0].bytes, computed.rows[0].chars);
   });
 
+  it('supports canonical redistribution evidence three states and legacy string compatibility', async () => {
+    const denied = await request(server.baseUrl, 'POST', '/api/v1/sources', {
+      title: '再散布 denied',
+      category: 'community_skill',
+      provider: '第三方',
+      third_party_auto_fetched: true,
+      redistribution_evidence: { reference: 'license-deny-001', allows_redistribution: false },
+      raw_text: 'denied 原文'
+    });
+    assert.equal(denied.status, 201);
+    assert.equal(denied.json.source.redistribution_status, 'denied');
+    assert.equal(denied.json.source.redistribution_allowed, false);
+    assert.deepEqual(denied.json.source.redistribution_evidence, {
+      reference: 'license-deny-001',
+      allows_redistribution: false
+    });
+    assert.equal(denied.json.source.redistribution_authorization_evidence, 'license-deny-001');
+    assert.equal(denied.json.snapshot.captured_source.redistribution_status, 'denied');
+    assert.equal(denied.json.snapshot.captured_source.redistribution_allowed, false);
+    assert.equal(denied.json.snapshot.captured_source.boyi_authorization_effective, false);
+
+    const allowed = await request(server.baseUrl, 'POST', '/api/v1/sources', {
+      title: '再散布 allowed',
+      category: 'official_skill',
+      provider: '柏毅',
+      redistribution_evidence: { reference: 'license-allow-001', allows_redistribution: true },
+      raw_text: 'allowed 原文'
+    });
+    assert.equal(allowed.status, 201);
+    assert.equal(allowed.json.source.redistribution_status, 'allowed');
+    assert.equal(allowed.json.source.redistribution_allowed, true);
+    assert.deepEqual(allowed.json.source.redistribution_evidence, {
+      reference: 'license-allow-001',
+      allows_redistribution: true
+    });
+
+    const notEvaluated = await request(server.baseUrl, 'POST', '/api/v1/sources', {
+      title: '再散布 not_evaluated',
+      category: 'personal_prompt',
+      provider: '柏毅',
+      redistribution_evidence: null,
+      raw_text: 'not_evaluated 原文'
+    });
+    assert.equal(notEvaluated.status, 201);
+    assert.equal(notEvaluated.json.source.redistribution_status, 'not_evaluated');
+    assert.equal(notEvaluated.json.source.redistribution_allowed, false);
+    assert.equal(notEvaluated.json.source.redistribution_evidence, null);
+    assert.equal(notEvaluated.json.source.redistribution_authorization_evidence, null);
+
+    const legacy = await request(server.baseUrl, 'POST', '/api/v1/sources', {
+      title: '舊字串 evidence',
+      category: 'personal_prompt',
+      provider: '柏毅',
+      redistribution_authorization_evidence: 'legacy ref-001',
+      raw_text: 'legacy 原文'
+    });
+    assert.equal(legacy.status, 201);
+    assert.equal(legacy.json.source.redistribution_status, 'allowed');
+    assert.equal(legacy.json.source.redistribution_allowed, true);
+    assert.deepEqual(legacy.json.source.redistribution_evidence, {
+      reference: 'legacy ref-001',
+      allows_redistribution: true
+    });
+    assert.equal(legacy.json.source.redistribution_authorization_evidence, 'legacy ref-001');
+
+    const malformedMissingBool = await request(server.baseUrl, 'POST', '/api/v1/sources', {
+      title: 'malformed evidence',
+      category: 'personal_prompt',
+      provider: '柏毅',
+      redistribution_evidence: { reference: 'missing-bool' },
+      raw_text: 'x'
+    });
+    assert.equal(malformedMissingBool.status, 400);
+    assert.equal(malformedMissingBool.json.error.code, 'validation_error');
+    assert.equal(malformedMissingBool.json.error.details[0].field, 'redistribution_evidence.allows_redistribution');
+
+    const bothForms = await request(server.baseUrl, 'POST', '/api/v1/sources', {
+      title: 'both evidence forms',
+      category: 'personal_prompt',
+      provider: '柏毅',
+      redistribution_evidence: { reference: 'a', allows_redistribution: true },
+      redistribution_authorization_evidence: 'legacy a',
+      raw_text: 'x'
+    });
+    assert.equal(bothForms.status, 400);
+    assert.equal(bothForms.json.error.code, 'validation_error');
+    assert.equal(bothForms.json.error.details[0].code, 'conflict');
+  });
+
   it('validates source input and malformed JSON', async () => {
     const invalidCategory = await request(server.baseUrl, 'POST', '/api/v1/sources', {
       title: 'x',

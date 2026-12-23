@@ -1,0 +1,597 @@
+import assert from 'node:assert/strict';
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { existsSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { after, before, beforeEach, describe, it } from 'node:test';
+import { createApi } from '../src/app.ts';
+import { request, startTestServer, type TestServer } from './helpers.ts';
+
+const testDir = dirname(fileURLToPath(import.meta.url));
+const cServicePath =
+  process.env.AI_STUDIO_P0_ANALYSIS_SERVICE ??
+  resolve(testDir, '../../../p0-analysis/analysis/src/service.ts');
+if (!existsSync(cServicePath)) {
+  throw new Error(
+    `C 022d83d AnalysisService not found at ${cServicePath}; set AI_STUDIO_P0_ANALYSIS_SERVICE to the p0-analysis/analysis/src/service.ts path`
+  );
+}
+const { AnalysisService } = (await import(pathToFileURL(cServicePath).href)) as {
+  AnalysisService: new () => any;
+};
+
+interface StubRequest {
+  method: string;
+  url: string;
+  headers: Record<string, string | string[] | undefined>;
+  body: any;
+  rawBody: string;
+}
+
+interface LoopbackStub {
+  url: string;
+  requests: StubRequest[];
+  setStatus(status: number): void;
+  reset(): void;
+  close(): Promise<void>;
+}
+
+async function startLoopbackStub(kind: 'local' | 'cloud'): Promise<LoopbackStub> {
+  let status = 200;
+  const requests: StubRequest[] = [];
+  const server: Server = createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => chunks.push(chunk));
+    req.on('end', () => {
+      const rawBody = Buffer.concat(chunks).toString('utf8');
+      let parsed: any = null;
+      try {
+        parsed = JSON.parse(rawBody);
+      } catch {
+        parsed = null;
+      }
+      requests.push({
+        method: req.method ?? '',
+        url: req.url ?? '',
+        headers: req.headers,
+        body: parsed,
+        rawBody
+      });
+      const payload = JSON.stringify({ ok: status >= 200 && status < 300, stub: kind });
+      res.statusCode = status;
+      res.setHeader('Content-Type', 'application/json');
+      res.setHeader('Content-Length', Buffer.byteLength(payload, 'utf8').toString());
+      res.end(payload);
+    });
+  });
+  await new Promise<void>((resolveListen) => server.listen(0, '127.0.0.1', () => resolveListen()));
+  const address = server.address() as AddressInfo;
+  return {
+    url: `http://127.0.0.1:${address.port}/stub-${kind}`,
+    requests,
+    setStatus(next: number) {
+      status = next;
+    },
+    reset() {
+      requests.length = 0;
+    },
+    async close() {
+      await new Promise<void>((resolveClose, rejectClose) =>
+        server.close((error) => (error ? rejectClose(error) : resolveClose()))
+      );
+    }
+  };
+}
+
+interface BItem {
+  label: string;
+  source: any;
+  snapshot: any;
+  evidence?: { reference: string; allows_redistribution: boolean } | null;
+}
+
+function expectedEligibility(source: any): {
+  selected_local_endpoint_send_eligible: boolean;
+  selected_cloud_endpoint_send_eligible: boolean;
+  redistribution_status: 'allowed' | 'denied' | 'not_evaluated';
+} {
+  const thirdParty = source.third_party_auto_fetched === true;
+  const selfConfirmed = thirdParty ? false : source.boyi_authorization_effective === true;
+  return {
+    selected_local_endpoint_send_eligible: true,
+    selected_cloud_endpoint_send_eligible: thirdParty ? true : selfConfirmed,
+    redistribution_status: source.redistribution_status
+  };
+}
+
+function cSourceInput(source: any): Record<string, any> {
+  const thirdParty = source.third_party_auto_fetched === true;
+  const selfConfirmed = thirdParty ? false : source.boyi_authorization_effective === true;
+  const authorization: Record<string, any> = { self_confirmed: selfConfirmed };
+  if (selfConfirmed) authorization.confirmed_by = '柏毅';
+  if (source.redistribution_evidence) authorization.redistribution_evidence = source.redistribution_evidence;
+  return {
+    category: source.category,
+    provider: source.provider,
+    title: source.title,
+    ...(source.source_url ? { source_url: source.source_url } : {}),
+    acquisition_mode: thirdParty ? 'third_party_auto_scrape' : 'manual',
+    authorization
+  };
+}
+
+function cBaselineEligibility(source: any, snapshot: any): {
+  selected_local_endpoint_send_eligible: boolean;
+  selected_cloud_endpoint_send_eligible: boolean;
+  redistribution_status: string;
+} {
+  const service = new AnalysisService();
+  const cSource = service.create_source(cSourceInput(source));
+  const cSnapshot = service.create_snapshot({
+    source_id: cSource.id,
+    content: snapshot.raw_text
+  });
+  assert.equal(cSource.authorization.self_confirmed, source.third_party_auto_fetched ? false : source.boyi_authorization_effective);
+  if (source.third_party_auto_fetched) {
+    assert.equal(cSource.authorization.self_confirmed, false);
+  }
+  return {
+    selected_local_endpoint_send_eligible: cSnapshot.selected_local_endpoint_send_eligible,
+    selected_cloud_endpoint_send_eligible: cSnapshot.selected_cloud_endpoint_send_eligible,
+    redistribution_status: cSnapshot.redistribution_status
+  };
+}
+
+async function createBItem(
+  baseUrl: string,
+  label: string,
+  options: {
+    category: 'personal_prompt' | 'official_skill' | 'community_skill';
+    confirmed?: boolean;
+    thirdParty?: boolean;
+    evidence?: { reference: string; allows_redistribution: boolean } | null;
+  }
+): Promise<BItem> {
+  const body: Record<string, unknown> = {
+    title: `submission-${label}`,
+    category: options.category,
+    provider: options.thirdParty ? 'third-party' : '柏毅',
+    raw_text: `必要素材-${label}`,
+    authorization_confirmed_by_boyi: options.confirmed === true,
+    third_party_auto_fetched: options.thirdParty === true
+  };
+  if (options.evidence !== undefined) {
+    body.redistribution_evidence = options.evidence;
+  }
+  const response = await request(baseUrl, 'POST', '/api/v1/sources', body);
+  assert.equal(response.status, 201, `create source ${label}: ${response.text}`);
+  return {
+    label,
+    source: response.json.source,
+    snapshot: response.json.snapshot,
+    evidence: options.evidence
+  };
+}
+
+function assertMinimalPayload(payload: any, item: BItem, endpointKind: 'local' | 'cloud', endpointLabel: string): void {
+  if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) {
+    assert.fail('Payload must be a JSON object');
+  }
+  assert.deepEqual(Object.keys(payload).sort(), [
+    'content',
+    'endpoint_kind',
+    'endpoint_label',
+    'item_id',
+    'snapshot_id',
+    'source_id',
+    'submission_id'
+  ]);
+  assert.equal(payload.endpoint_kind, endpointKind);
+  assert.equal(payload.endpoint_label, endpointLabel);
+  assert.equal(payload.source_id, item.source.id);
+  assert.equal(payload.snapshot_id, item.snapshot.id);
+  assert.equal(payload.content, item.snapshot.raw_text);
+  const serialized = JSON.stringify(payload).toLowerCase();
+  for (const forbidden of [
+    'authorization_confirmed_by_boyi',
+    'boyi_authorization_effective',
+    'third_party_auto_fetched',
+    'redistribution',
+    'metadata',
+    'api_key',
+    'token',
+    'password',
+    'secret',
+    'credential'
+  ]) {
+    assert.equal(serialized.includes(forbidden), false, `payload must not contain ${forbidden}`);
+  }
+}
+
+describe('analysis submissions B+C+PG+loopback stub integration', () => {
+  let localStub: LoopbackStub;
+  let cloudStub: LoopbackStub;
+  let server: TestServer;
+
+  before(async () => {
+    localStub = await startLoopbackStub('local');
+    cloudStub = await startLoopbackStub('cloud');
+    server = await startTestServer({
+      analysisEndpoints: { local: localStub.url, cloud: cloudStub.url }
+    });
+  });
+
+  after(async () => {
+    await server.close();
+    await localStub.close();
+    await cloudStub.close();
+  });
+
+  beforeEach(() => {
+    localStub.reset();
+    cloudStub.reset();
+    localStub.setStatus(200);
+    cloudStub.setStatus(200);
+  });
+
+  it('enforces single-item eligibility for all categories, third-party non-inheritance, and C 022d83d baseline', async () => {
+    const categories: Array<'personal_prompt' | 'official_skill' | 'community_skill'> = [
+      'personal_prompt',
+      'official_skill',
+      'community_skill'
+    ];
+    const unconfirmedItems: BItem[] = [];
+    const confirmedItems: BItem[] = [];
+    for (const category of categories) {
+      unconfirmedItems.push(
+        await createBItem(server.baseUrl, `unconfirmed-${category}`, { category, confirmed: false })
+      );
+      confirmedItems.push(
+        await createBItem(server.baseUrl, `confirmed-${category}`, { category, confirmed: true })
+      );
+    }
+    const thirdAllowed = await createBItem(server.baseUrl, 'third-party-allowed', {
+      category: 'community_skill',
+      thirdParty: true,
+      confirmed: false,
+      evidence: { reference: 'license-allow-001', allows_redistribution: true }
+    });
+    const thirdDenied = await createBItem(server.baseUrl, 'third-party-denied', {
+      category: 'community_skill',
+      thirdParty: true,
+      confirmed: false,
+      evidence: { reference: 'license-deny-001', allows_redistribution: false }
+    });
+    const thirdNotEvaluated = await createBItem(server.baseUrl, 'third-party-not-evaluated', {
+      category: 'community_skill',
+      thirdParty: true,
+      confirmed: false
+    });
+    const thirdRawTrue = await createBItem(server.baseUrl, 'third-party-raw-true', {
+      category: 'personal_prompt',
+      thirdParty: true,
+      confirmed: true,
+      evidence: { reference: 'license-raw-true-denied', allows_redistribution: false }
+    });
+    assert.equal(thirdRawTrue.source.authorization_confirmed_by_boyi, true);
+    assert.equal(thirdRawTrue.source.third_party_auto_fetched, true);
+    assert.equal(thirdRawTrue.source.boyi_authorization_effective, false);
+    assert.equal(thirdRawTrue.source.redistribution_status, 'denied');
+    assert.equal(thirdRawTrue.snapshot.captured_source.authorization_confirmed_by_boyi, true);
+    assert.equal(thirdRawTrue.snapshot.captured_source.boyi_authorization_effective, false);
+    assert.deepEqual(thirdRawTrue.snapshot.captured_source.redistribution_evidence, {
+      reference: 'license-raw-true-denied',
+      allows_redistribution: false
+    });
+    assert.equal(thirdRawTrue.snapshot.captured_source.redistribution_status, 'denied');
+
+    // Unconfirmed manual: all 3 categories local allowed, cloud blocked zero call or fallback.
+    for (const item of unconfirmedItems) {
+      const cEligibility = cBaselineEligibility(item.source, item.snapshot);
+      assert.deepEqual(cEligibility, expectedEligibility(item.source));
+      assert.deepEqual(cEligibility, {
+        selected_local_endpoint_send_eligible: true,
+        selected_cloud_endpoint_send_eligible: false,
+        redistribution_status: 'not_evaluated'
+      });
+
+      const blocked = await request(server.baseUrl, 'POST', '/api/v1/analysis/submissions', {
+        endpoint_kind: 'cloud',
+        endpoint_label: 'stub-cloud',
+        items: [{ item_id: `${item.label}-cloud`, source_id: item.source.id, snapshot_id: item.snapshot.id }]
+      });
+      assert.equal(blocked.status, 200, blocked.text);
+      assert.equal(blocked.json.sent_count, 0);
+      assert.equal(blocked.json.blocked_count, 1);
+      assert.equal(blocked.json.failed_count, 0);
+      assert.deepEqual(blocked.json.results[0], {
+        item_id: `${item.label}-cloud`,
+        source_id: item.source.id,
+        snapshot_id: item.snapshot.id,
+        status: 'blocked',
+        endpoint_call_attempted: false,
+        eligibility: cEligibility,
+        error: 'cloud_endpoint_not_eligible'
+      });
+      assert.equal(localStub.requests.length, 0, 'blocked cloud must not fall back to local');
+      assert.equal(cloudStub.requests.length, 0, 'blocked cloud must make zero cloud calls');
+
+      const localSent = await request(server.baseUrl, 'POST', '/api/v1/analysis/submissions', {
+        endpoint_kind: 'local',
+        endpoint_label: 'stub-local',
+        items: [{ item_id: `${item.label}-local`, source_id: item.source.id, snapshot_id: item.snapshot.id }]
+      });
+      assert.equal(localSent.status, 200, localSent.text);
+      assert.equal(localSent.json.sent_count, 1);
+      assert.equal(localSent.json.results[0].status, 'sent');
+      assert.equal(localSent.json.results[0].endpoint_call_attempted, true);
+      assert.equal(localSent.json.results[0].error, null);
+      assert.deepEqual(localSent.json.results[0].eligibility, cEligibility);
+      assert.equal(localStub.requests.length, 1);
+      assertMinimalPayload(localStub.requests[0]!.body, item, 'local', 'stub-local');
+      assert.equal(cloudStub.requests.length, 0);
+      localStub.reset();
+    }
+
+    // Confirmed manual: all 3 categories local+cloud eligible.
+    for (const item of confirmedItems) {
+      const cEligibility = cBaselineEligibility(item.source, item.snapshot);
+      assert.deepEqual(cEligibility, {
+        selected_local_endpoint_send_eligible: true,
+        selected_cloud_endpoint_send_eligible: true,
+        redistribution_status: 'not_evaluated'
+      });
+      const submitted = await request(server.baseUrl, 'POST', '/api/v1/analysis/submissions', {
+        endpoint_kind: 'cloud',
+        endpoint_label: 'stub-cloud',
+        items: [{ item_id: `${item.label}-cloud`, source_id: item.source.id, snapshot_id: item.snapshot.id }]
+      });
+      assert.equal(submitted.status, 200, submitted.text);
+      assert.equal(submitted.json.sent_count, 1);
+      assert.equal(submitted.json.results[0].status, 'sent');
+      assert.deepEqual(submitted.json.results[0].eligibility, cEligibility);
+      assert.equal(cloudStub.requests.length, 1);
+      assertMinimalPayload(cloudStub.requests[0]!.body, item, 'cloud', 'stub-cloud');
+      assert.equal(localStub.requests.length, 0);
+      cloudStub.reset();
+    }
+
+    // Third-party: local/cloud eligible, self_confirmed false, no authorization/redistribution in payload.
+    for (const [item, expectedStatus] of [
+      [thirdAllowed, 'allowed'],
+      [thirdDenied, 'denied'],
+      [thirdNotEvaluated, 'not_evaluated'],
+      [thirdRawTrue, 'denied']
+    ] as const) {
+      const cEligibility = cBaselineEligibility(item.source, item.snapshot);
+      assert.deepEqual(cEligibility, {
+        selected_local_endpoint_send_eligible: true,
+        selected_cloud_endpoint_send_eligible: true,
+        redistribution_status: expectedStatus
+      });
+      assert.equal(item.source.redistribution_status, expectedStatus);
+      assert.equal(item.snapshot.captured_source.redistribution_status, expectedStatus);
+      assert.equal(item.source.redistribution_allowed, expectedStatus === 'allowed');
+
+      const submitted = await request(server.baseUrl, 'POST', '/api/v1/analysis/submissions', {
+        endpoint_kind: 'cloud',
+        endpoint_label: 'stub-cloud',
+        items: [{ item_id: `${item.label}-cloud`, source_id: item.source.id, snapshot_id: item.snapshot.id }]
+      });
+      assert.equal(submitted.status, 200, submitted.text);
+      assert.equal(submitted.json.sent_count, 1);
+      assert.deepEqual(submitted.json.results[0].eligibility, cEligibility);
+      assert.equal(cloudStub.requests.length, 1);
+      assertMinimalPayload(cloudStub.requests[0]!.body, item, 'cloud', 'stub-cloud');
+      const payload = cloudStub.requests[0]!.body;
+      assert.equal('authorization_confirmed_by_boyi' in payload, false);
+      assert.equal('redistribution_evidence' in payload, false);
+      cloudStub.reset();
+    }
+  });
+
+  it('mixed batch routes eligible items only, keeps unconfirmed blocked with zero calls and no fallback, and matches C baseline per item', async () => {
+    const unconfirmed = await createBItem(server.baseUrl, 'mixed-unconfirmed-personal', {
+      category: 'personal_prompt',
+      confirmed: false
+    });
+    const confirmed = await createBItem(server.baseUrl, 'mixed-confirmed-official', {
+      category: 'official_skill',
+      confirmed: true
+    });
+    const third = await createBItem(server.baseUrl, 'mixed-third-party', {
+      category: 'community_skill',
+      thirdParty: true,
+      confirmed: false,
+      evidence: { reference: 'mixed-license', allows_redistribution: true }
+    });
+    const items = [unconfirmed, confirmed, third];
+    const requestItems = items.map((item) => ({
+      item_id: item.label,
+      source_id: item.source.id,
+      snapshot_id: item.snapshot.id
+    }));
+
+    const cloudMixed = await request(server.baseUrl, 'POST', '/api/v1/analysis/submissions', {
+      endpoint_kind: 'cloud',
+      endpoint_label: 'stub-cloud',
+      items: requestItems
+    });
+    assert.equal(cloudMixed.status, 200, cloudMixed.text);
+    assert.equal(cloudMixed.json.sent_count, 2);
+    assert.equal(cloudMixed.json.blocked_count, 1);
+    assert.equal(cloudMixed.json.failed_count, 0);
+    assert.deepEqual(
+      cloudMixed.json.results.map((r: any) => [r.item_id, r.status, r.endpoint_call_attempted, r.error]),
+      [
+        [unconfirmed.label, 'blocked', false, 'cloud_endpoint_not_eligible'],
+        [confirmed.label, 'sent', true, null],
+        [third.label, 'sent', true, null]
+      ]
+    );
+    for (const item of items) {
+      assert.deepEqual(
+        cloudMixed.json.results.find((r: any) => r.item_id === item.label).eligibility,
+        cBaselineEligibility(item.source, item.snapshot)
+      );
+    }
+    assert.equal(cloudStub.requests.length, 2);
+    assert.equal(localStub.requests.length, 0, 'no cloud->local fallback');
+    const cloudPayloads = cloudStub.requests.map((r) => r.body);
+    assert.deepEqual(
+      cloudPayloads.map((p) => p.item_id).sort(),
+      [confirmed.label, third.label].sort()
+    );
+    for (const payload of cloudPayloads) {
+      const item = items.find((entry) => entry.label === payload.item_id);
+      assert.ok(item);
+      assertMinimalPayload(payload, item, 'cloud', 'stub-cloud');
+    }
+    cloudStub.reset();
+
+    const localMixed = await request(server.baseUrl, 'POST', '/api/v1/analysis/submissions', {
+      endpoint_kind: 'local',
+      endpoint_label: 'stub-local',
+      items: requestItems
+    });
+    assert.equal(localMixed.status, 200, localMixed.text);
+    assert.equal(localMixed.json.sent_count, 3);
+    assert.equal(localMixed.json.blocked_count, 0);
+    assert.equal(localStub.requests.length, 3);
+    assert.equal(cloudStub.requests.length, 0);
+    assert.deepEqual(
+      localMixed.json.results.map((r: any) => [r.item_id, r.status]),
+      items.map((item) => [item.label, 'sent'])
+    );
+  });
+
+  it('rejects request-level errors before any endpoint call and never redirects or falls back on endpoint failure', async () => {
+    const confirmed = await createBItem(server.baseUrl, 'error-confirmed', {
+      category: 'personal_prompt',
+      confirmed: true
+    });
+    const other = await createBItem(server.baseUrl, 'error-other', {
+      category: 'official_skill',
+      confirmed: true
+    });
+    const itemBody = {
+      endpoint_kind: 'local',
+      endpoint_label: 'stub-local',
+      items: [{ item_id: 'one', source_id: confirmed.source.id, snapshot_id: confirmed.snapshot.id }]
+    };
+
+    const credentialTop = await request(server.baseUrl, 'POST', '/api/v1/analysis/submissions', {
+      ...itemBody,
+      api_key: 'sk-never-send'
+    });
+    assert.equal(credentialTop.status, 400);
+    assert.equal(credentialTop.json.error.code, 'invalid_credentials');
+
+    const credentialItem = await request(server.baseUrl, 'POST', '/api/v1/analysis/submissions', {
+      ...itemBody,
+      items: [
+        {
+          item_id: 'one',
+          source_id: confirmed.source.id,
+          snapshot_id: confirmed.snapshot.id,
+          authorization: 'Bearer secret'
+        }
+      ]
+    });
+    assert.equal(credentialItem.status, 400);
+    assert.equal(credentialItem.json.error.code, 'invalid_credentials');
+
+    const unknownField = await request(server.baseUrl, 'POST', '/api/v1/analysis/submissions', {
+      ...itemBody,
+      unexpected: true
+    });
+    assert.equal(unknownField.status, 400);
+    assert.equal(unknownField.json.error.code, 'invalid_request');
+
+    const emptyItems = await request(server.baseUrl, 'POST', '/api/v1/analysis/submissions', {
+      endpoint_kind: 'local',
+      endpoint_label: 'stub-local',
+      items: []
+    });
+    assert.equal(emptyItems.status, 400);
+    assert.equal(emptyItems.json.error.code, 'invalid_request');
+
+    const missingSource = await request(server.baseUrl, 'POST', '/api/v1/analysis/submissions', {
+      endpoint_kind: 'local',
+      endpoint_label: 'stub-local',
+      items: [
+        {
+          item_id: 'missing',
+          source_id: '00000000-0000-4000-8000-000000000000',
+          snapshot_id: confirmed.snapshot.id
+        }
+      ]
+    });
+    assert.equal(missingSource.status, 404);
+    assert.equal(missingSource.json.error.code, 'item_not_found');
+
+    const mismatch = await request(server.baseUrl, 'POST', '/api/v1/analysis/submissions', {
+      endpoint_kind: 'local',
+      endpoint_label: 'stub-local',
+      items: [
+        { item_id: 'mismatch', source_id: other.source.id, snapshot_id: confirmed.snapshot.id }
+      ]
+    });
+    assert.equal(mismatch.status, 422);
+    assert.equal(mismatch.json.error.code, 'snapshot_source_mismatch');
+
+    const legacy = await request(server.baseUrl, 'POST', '/api/v1/analysis/submissions', {
+      endpoint_kind: 'local',
+      endpoint_label: 'stub-local',
+      items: [
+        {
+          item_id: 'legacy-fixture',
+          source_id: '10000000-0000-4000-8000-000000000001',
+          snapshot_id: '20000000-0000-4000-8000-000000000001'
+        }
+      ]
+    });
+    assert.equal(legacy.status, 409);
+    assert.equal(legacy.json.error.code, 'unmappable_legacy');
+
+    assert.equal(localStub.requests.length, 0);
+    assert.equal(cloudStub.requests.length, 0);
+
+    // Endpoint failure: failed with endpoint_error, one attempt, no cloud fallback.
+    localStub.setStatus(500);
+    const failed = await request(server.baseUrl, 'POST', '/api/v1/analysis/submissions', {
+      ...itemBody,
+      items: [
+        { item_id: 'fail-local', source_id: confirmed.source.id, snapshot_id: confirmed.snapshot.id }
+      ]
+    });
+    assert.equal(failed.status, 200, failed.text);
+    assert.equal(failed.json.sent_count, 0);
+    assert.equal(failed.json.failed_count, 1);
+    assert.equal(failed.json.results[0].status, 'failed');
+    assert.equal(failed.json.results[0].endpoint_call_attempted, true);
+    assert.equal(failed.json.results[0].error, 'endpoint_error');
+    assert.equal(localStub.requests.length, 1);
+    assert.equal(cloudStub.requests.length, 0, 'failed local must not fall back to cloud');
+    localStub.setStatus(200);
+
+    // Loopback-only endpoint configuration guard (no external URL / no credential URL accepted).
+    assert.throws(
+      () =>
+        createApi({
+          databaseConfig: server.databaseConfig,
+          analysisEndpoints: { cloud: 'https://example.com/collect' }
+        }),
+      /loopback/
+    );
+    assert.throws(
+      () =>
+        createApi({
+          databaseConfig: server.databaseConfig,
+          analysisEndpoints: { local: 'http://user:pass@127.0.0.1:9999/stub' }
+        }),
+      /credentials/
+    );
+  });
+});

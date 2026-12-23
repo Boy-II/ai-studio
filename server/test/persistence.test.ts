@@ -40,6 +40,7 @@ describe('PostgreSQL persistence across server restart', () => {
         provider: '柏毅',
         source_reference: '筆記 §3',
         authorization_confirmed_by_boyi: true,
+        redistribution_evidence: { reference: 'persist-license-001', allows_redistribution: false },
         raw_text: rawText
       });
       assert.equal(source.status, 201);
@@ -107,6 +108,13 @@ describe('PostgreSQL persistence across server restart', () => {
         instance: (await request(first.baseUrl, 'GET', `/api/v1/instances/${instanceId}`)).json
       };
       assert.equal(beforeClose.source.source_reference, '筆記 §3');
+      assert.equal(beforeClose.source.redistribution_status, 'denied');
+      assert.equal(beforeClose.source.redistribution_allowed, false);
+      assert.deepEqual(beforeClose.source.redistribution_evidence, {
+        reference: 'persist-license-001',
+        allows_redistribution: false
+      });
+      assert.equal(beforeClose.snapshot.captured_source.redistribution_status, 'denied');
       assert.equal(beforeClose.character.default_costume_version_id, costumeV1Id);
     } finally {
       await first.close();
