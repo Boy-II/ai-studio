@@ -115,7 +115,18 @@ describe('OpenAPI contract', () => {
       '/api/v1/costume_versions/{version_id}',
       '/api/v1/scenes',
       '/api/v1/scenes/{scene_id}/instances',
-      '/api/v1/instances/{instance_id}'
+      '/api/v1/instances/{instance_id}',
+      '/api/v1/analysis/batches',
+      '/api/v1/analysis/batches/{batch_id}',
+      '/api/v1/analysis/batches/{batch_id}/complete',
+      '/api/v1/analysis/batches/{batch_id}/fail',
+      '/api/v1/analysis/candidates',
+      '/api/v1/analysis/pending',
+      '/api/v1/analysis/candidates/{candidate_id}',
+      '/api/v1/analysis/candidates/{candidate_id}/resubmit',
+      '/api/v1/search',
+      '/api/v1/output-inputs',
+      '/api/v1/rules'
     ];
     for (const path of requiredPaths) {
       assert.ok(path in document.paths, `Contract is missing ${path}`);
@@ -133,10 +144,40 @@ describe('OpenAPI contract', () => {
       'Costume',
       'CostumeVersion',
       'Scene',
-      'SceneInstance'
+      'SceneInstance',
+      'AnalysisBatch',
+      'AnalysisBatchCreateRequest',
+      'AnalysisCandidate',
+      'AnalysisCandidateCreateRequest',
+      'AnalysisCandidateResubmitRequest',
+      'RuleRecord',
+      'OutputInputsResponse',
+      'SearchPage'
     ]) {
       assert.ok(document.components.schemas[schemaName], `Missing schema ${schemaName}`);
     }
+    assert.equal('/api/v1/analysis/candidates/{candidate_id}/fix' in document.paths, false);
+    assert.deepEqual(
+      document.components.schemas.AnalysisCandidate.required.slice().sort(),
+      [
+        'id',
+        'snapshot_id',
+        'batch_id',
+        'kind',
+        'name',
+        'content',
+        'model_applicability',
+        'citation',
+        'provenance',
+        'status',
+        'rejection',
+        'attempts',
+        'routing',
+        'history',
+        'created_at',
+        'updated_at'
+      ].sort()
+    );
     const instanceUpdate = document.components.schemas.SceneInstanceUpdateRequest;
     assert.deepEqual(Object.keys(instanceUpdate.properties).sort(), [
       'action',

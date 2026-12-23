@@ -6,7 +6,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveProvisioningSql, testRoles } from './helpers.ts';
 
-const P0_DATA_COMMIT = '58645f158452b5d3a50556f371a272799cfdce85';
+const P0_DATA_COMMIT = '6a84f37764ab57aac733fc5dc49da761c5cf0200';
 const EXPECTED_MIGRATION_UP_SHA256: Record<string, string> = {
   '0000_common_functions': '094e8d5615f87a77c3fc4247f1b30655d7d2696a0bef7d6eedda724cefd0cb11',
   '0001_sources_and_assets': '69aaca99245e6130f9c1b1a9f76da3ccb033e2ae6806d54b1beb4417ca0bdb4c',
@@ -17,15 +17,17 @@ const EXPECTED_MIGRATION_UP_SHA256: Record<string, string> = {
   '0006_scenes_instances': '45ff32c703735bafacabac047e8edd3a7594d2faddb651b278ccfb2fde7ffc9f',
   '0007_approval_integrity': 'a4c351c904c990f68a07780e7810bc845f9bd53fa0c8d8dd23b9a98b7c335fe8',
   '0008_vocabulary_rollback_security':
-    'e56a4c12a244b829aa2a7212c48dac2141bbbac0cbde87a1c371bf23d967e163'
+    'e56a4c12a244b829aa2a7212c48dac2141bbbac0cbde87a1c371bf23d967e163',
+  '0009_analysis_candidate_persistence':
+    'fd608aa4846a5ebe6fe472b68e2e678e3928eb3d6544a1971d0ea6fceaa310bb'
 };
 const EXPECTED_PROVISIONING_SHA256: Record<string, string> = {
   'roles.sql': '40a35268a640a62de7d84341f4ad42e99daa929d7acc5e56f1c3b3724bf84247',
-  'grants.sql': 'd56a20e055ed0564d28848ecd0ea3591ef64efa762cd5d70d690410ad02fd1f0'
+  'grants.sql': 'd789538962756a5b377345bd2871ada12174f4f776a369acd97a1fb1962ed6ad'
 };
 const EXPECTED_PROVISIONING_SCRIPT_SHA256: Record<string, string> = {
   'run_provisioning_tests.sh':
-    '911b73a01b640e497f174526d0abf569923ab1b7cca938095f26f368551b084e'
+    'b4246af0c14c374c1d40a656f61e5244f5ba28eff6131f451d6760d1e392ce1d'
 };
 const EXPECTED_MIGRATION_DOWN_SHA256: Record<string, string> = {
   '0000_common_functions': '75048b28733559ed4be1ab131d2b1f8360084c928f6d88068fe2e2fcce9253ac',
@@ -37,7 +39,9 @@ const EXPECTED_MIGRATION_DOWN_SHA256: Record<string, string> = {
   '0006_scenes_instances': 'ea10658b6e06c1553570e21f77b7a74bdd15151947517822ad8689a25a41b2d7',
   '0007_approval_integrity': '60301caf4ace5d07fd7c885d56d3a64c8f29430bf1559b3c1f342a2017253906',
   '0008_vocabulary_rollback_security':
-    '85569a5a3251955de0bc425b4f98f6fa0518b3628b841050a74f2e7542288462'
+    '85569a5a3251955de0bc425b4f98f6fa0518b3628b841050a74f2e7542288462',
+  '0009_analysis_candidate_persistence':
+    '7d8f3ede15bc731a47068a16e80847d99b15f62e2657a8a4e2a32bd735156260'
 };
 
 const testDir = dirname(fileURLToPath(import.meta.url));
@@ -82,8 +86,8 @@ function main(): void {
   const port = String(56000 + (process.pid % 2000));
   const dbDir = extractP0Data(workRoot);
 
-  // Formal source of truth is the nine-migration data layer at p0-data commit 58645f1
-  // (0000-0008). Never copy server/migrations-draft or write into p0-data; verify all hashes.
+  // Formal source of truth is the ten-migration data layer at p0-data commit 6a84f37
+  // (0000-0009). Never copy server/migrations-draft or write into p0-data; verify all hashes.
   for (const [name, expectedUp] of Object.entries(EXPECTED_MIGRATION_UP_SHA256)) {
     const actualUp = createHash('sha256')
       .update(readFileSync(join(dbDir, 'migrations', `${name}.up.sql`)))

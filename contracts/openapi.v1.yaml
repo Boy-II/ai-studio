@@ -3,12 +3,27 @@ info:
   title: AI Studio P0 Core API
   version: 0.1.0
   description: |
-    AI Studio P0 first-batch core backend contract (local single-user workstation).
-    Persistence is PostgreSQL only, using the formal A-group p0/data commit 58645f1 nine migrations (0000-0008,
-    including 0006_scenes_instances and 0007_approval_integrity approval/delete integrity; no SQLite).
-    Scene/instance endpoints are implemented against 0006; B API exposes no rules/templates approval routes, so
-    0007 affects A DB approval/delete protections and SECURITY DEFINER functions/role tests only; all verification
-    uses isolated disposable PG 17.11 clusters without pgvector only.
+    AI Studio P0 core backend contract (local single-user workstation), including the second batch (A 0009).
+    Persistence is PostgreSQL only, using the formal A-group p0/data commit 6a84f37764ab57aac733fc5dc49da761c5cf0200
+    ten migrations 0000-0009 (including 0006_scenes_instances, 0007_approval_integrity, 0008 rollback security and
+    0009_analysis_candidate_persistence analysis batches/candidates/citation attempts/events/idempotency; no SQLite).
+    All verification uses isolated disposable PG 17.11 clusters without pgvector only.
+    Batch 2 endpoints call only A 0009 lifecycle/read functions and read views: POST/GET /api/v1/analysis/batches,
+    GET /api/v1/analysis/batches/{batch_id}, complete/fail (open/running -> completed/failed, same-terminal
+    idempotent, cross-terminal 409 zero writes), POST/GET /api/v1/analysis/candidates, GET /api/v1/analysis/pending
+    (returned_pending only), GET /api/v1/analysis/candidates/{candidate_id}, POST .../resubmit (canonical resubmit;
+    no /fix), GET /api/v1/search (ais_search_page JSONB), GET /api/v1/output-inputs (ais_output_inputs), GET
+    /api/v1/rules and GET /api/v1/rules/{rule_id} (analysis_rules_api). Candidate citation verification is C
+    canonical UTF-16 code-unit exact String#slice without trim/normalization; wrong citations are 201/200
+    returned_pending with rejection details and zero vocabulary/rule writes (not HTTP errors). Provenance is the
+    5-key manual all-null or llm four-required shape with credential keys/values rejected 400. Idempotency keys are
+    1..128 text + server canonical SHA-256 request_hash (scope analysis_batch:create and
+    analysis_candidate:create:<snapshot_id>), never echoed; replay same request 201, different request 409.
+    Resubmit routes exactly once on correction and conflicts 409 on stale expected_attempts or rolled_back batch.
+    Governance approve/reject/rollback routes keep their response shape; A 0009 synchronizes linked candidate
+    status/history in the same transaction and vocabulary rollback affects only vocabulary/rollouts, never rules,
+    candidates, snapshots or other batches. SQLSTATE mapping: P0002->404, 22023->400 validation_error,
+    23505/55000->409 conflict, 42501->403 forbidden.
     New source snapshots must persist a complete non-NULL frozen captured_source object (including computed
     fields at capture time, never reconstructed from mutable sources); API rejects incomplete/unknown captured_source
     input fields and legacy NULL rows return 409 unmappable_value. byte_length remains octet_length(raw_content)
@@ -60,18 +75,28 @@ info:
       Origin/Referer/X-Forwarded-* as identity; deployment must supply Authorization: Bearer via controlled server-side
       identity verification/injection or an equivalent trusted flow. Same-origin/proxy headers without a valid token
       still return 403 with no state change.
-      A provisioning p0-data 58645f1: ai_studio_owner owns public objects/runs migrations; ai_studio_app has exact
-      14-table SELECT/INSERT plus listed UPDATE/DELETE and ais_add_character_version only (no UPDATE sources, no
-      governance rights); ai_studio_approver (NOLOGIN, never granted to app) holds approval/rollback EXECUTE and
-      SELECT-only vocabulary tables (0008 rollback function is SECURITY DEFINER search_path=public, pg_temp; no
-      vocabulary UPDATE/INSERT for approver; search sync trigger runs as owner SECURITY DEFINER). Migrations 0000-0008
-      are the nine formal migrations (0008 does not modify 0000-0007). R1/R1-B1 plain source_reference additionally
+      A provisioning p0-data 6a84f37764ab57aac733fc5dc49da761c5cf0200: ai_studio_owner owns public objects/runs
+      migrations/fixtures/cleanup; ai_studio_app has exact 14-table SELECT/INSERT plus listed UPDATE/DELETE,
+      ais_add_character_version, SELECT on schema_migrations, the 0009 analysis tables/views, and EXECUTE on the
+      8 lifecycle/read functions (no analysis table DML, no direct vocabulary/rules/version/event table DML, no
+      governance EXECUTE); ai_studio_approver (NOLOGIN, never granted to app) holds the 4 approval/rejection plus
+      rollback EXECUTE and SELECT-only rules/templates/events/active views/vocabulary tables (0008/0009 rollback
+      function is SECURITY DEFINER; approver has no analysis table/view SELECT or lifecycle/read EXECUTE; search sync
+      trigger runs as owner SECURITY DEFINER). Migrations 0000-0009 are the ten formal migrations (0009 does not
+      modify 0000-0008). R1/R1-B1 plain source_reference additionally
       allows common fullwidth punctuation ，。、：；「」『』《》〈〉（）！？—…・ while URL query allowlists remain
       ASCII-only and all credential/scheme/ASCII = ? & % < > guards remain; fullwidth meta ＝＆％＜＞ are rejected
       (fullwidth ？ remains valid plain-reference punctuation), scheme/credential guards run on NFKC and decoded
       variants for safety decisions only (rejecting dangerous javascript：/data：/file：/vbscript： and uncleaned
       scheme:// URLs such as https：//... or ｊａｖａｓｃｒｉｐｔ:, token＝abc etc.) without a generic scheme-prefix bar on
       ordinary/Chinese labels; original accepted strings are stored unchanged.
+    - Output inputs is the single source: GET /api/v1/output-inputs calls ais_output_inputs(p_model) directly;
+      omitted model = NULL = all models; only generic/anima/moss/krea2/h3_image accepted; pending/rejected and
+      rolled_back vocabulary never appear; legacy approved rules with candidate_id NULL remain included under
+      model_scope compatibility. GET /api/v1/rules reads analysis_rules_api (includes pending/rejected for listing;
+      enabled derived by A) with model_scope and legacy nullable fields. GET /api/v1/search calls ais_search_page
+      directly and returns {query,total,limit,offset,items}; entity_types is one of 12 canonical types; ordering and
+      pagination are A's.
 
     Shared conventions:
     - All resource identifiers are server-generated UUID strings.
@@ -536,6 +561,411 @@ paths:
           $ref: '#/components/responses/NotFound'
         '405':
           $ref: '#/components/responses/MethodNotAllowed'
+  /api/v1/analysis/batches:
+    post:
+      tags: [Analysis]
+      operationId: createAnalysisBatch
+      summary: Create an analysis batch (manual open; immediate/background running)
+      description: |
+        Calls A 0009 ais_create_analysis_batch (owner SECURITY DEFINER, app EXECUTE only). Optional
+        idempotency_key is 1..128 chars; the server computes a canonical SHA-256 request_hash over the
+        validated semantic request (mode,label). Same key + same canonical request replays the original
+        resource with 201; same key + different request conflicts 409 with zero writes; the key is never
+        echoed. label is trimmed by A for batch_code/label; label codes are unique.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AnalysisBatchCreateRequest'
+      responses:
+        '201':
+          description: Analysis batch created or idempotently replayed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AnalysisBatch'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          $ref: '#/components/responses/Conflict'
+    get:
+      tags: [Analysis]
+      operationId: listAnalysisBatches
+      summary: List analysis batches from analysis_batches_api
+      responses:
+        '200':
+          description: Analysis batches ordered by created_at,id
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/AnalysisBatch'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+  /api/v1/analysis/batches/{batch_id}:
+    get:
+      tags: [Analysis]
+      operationId: getAnalysisBatch
+      summary: Read one analysis batch (batch_code and rollback included)
+      parameters:
+        - $ref: '#/components/parameters/BatchId'
+      responses:
+        '200':
+          description: Analysis batch
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AnalysisBatch'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /api/v1/analysis/batches/{batch_id}/complete:
+    post:
+      tags: [Analysis]
+      operationId: completeAnalysisBatch
+      summary: Complete an open/running analysis batch (same-terminal idempotent)
+      description: |
+        Calls ais_complete_analysis_batch. open/running -> completed; already completed replays 200
+        unchanged; failed cannot complete (409 conflict, zero writes); unknown 404.
+      parameters:
+        - $ref: '#/components/parameters/BatchId'
+      responses:
+        '200':
+          description: Updated or unchanged completed analysis batch
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AnalysisBatch'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+  /api/v1/analysis/batches/{batch_id}/fail:
+    post:
+      tags: [Analysis]
+      operationId: failAnalysisBatch
+      summary: Fail an open/running analysis batch (same-terminal idempotent)
+      description: |
+        Calls ais_fail_analysis_batch. open/running -> failed; already failed replays 200 unchanged;
+        completed cannot fail (409 conflict, zero writes); unknown 404.
+      parameters:
+        - $ref: '#/components/parameters/BatchId'
+      responses:
+        '200':
+          description: Updated or unchanged failed analysis batch
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AnalysisBatch'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+  /api/v1/analysis/candidates:
+    post:
+      tags: [Analysis]
+      operationId: createAnalysisCandidate
+      summary: Create a candidate and verify its citation using UTF-16 code-unit offsets
+      description: |
+        Calls A 0009 ais_create_analysis_candidate after the B layer reads the immutable snapshot and
+        verifies the citation exactly as C canonical (UTF-16 code-unit String#slice, no trim or Unicode
+        normalization). Wrong/missing citations are a normal 201 returned_pending response with
+        routing {target:none}, rejection details and zero vocabulary/rule rows; they are not HTTP errors.
+        Manual provenance normalizes to mode=manual with all four LLM fields null; llm provenance
+        requires endpoint_label/model/config_version/called_at and any credential-like key/value or
+        unknown key is 400. Optional idempotency_key 1..128 + server canonical SHA-256 request_hash has
+        scope analysis_candidate:create:<snapshot_id>; replay same body 201 same resource, different
+        request 409, key never echoed. Duplicate term in the same batch is 409; rolled_back/terminal
+        batch 409 with zero writes; omitted batch_id creates an implicit manual open batch atomically.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AnalysisCandidateCreateRequest'
+      responses:
+        '201':
+          description: Candidate returned_pending or routed (idempotent replay returns 201)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AnalysisCandidate'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+    get:
+      tags: [Analysis]
+      operationId: listAnalysisCandidates
+      summary: List candidates with optional status/snapshot_id/batch_id filters
+      parameters:
+        - name: status
+          in: query
+          schema:
+            $ref: '#/components/schemas/CandidateStatus'
+        - name: snapshot_id
+          in: query
+          schema:
+            type: string
+            format: uuid
+        - name: batch_id
+          in: query
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Candidates ordered by created_at,id
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/AnalysisCandidate'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+  /api/v1/analysis/pending:
+    get:
+      tags: [Analysis]
+      operationId: listPendingAnalysisCandidates
+      summary: List only returned_pending candidates (optional snapshot_id/batch_id filters)
+      parameters:
+        - name: snapshot_id
+          in: query
+          schema:
+            type: string
+            format: uuid
+        - name: batch_id
+          in: query
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: returned_pending candidates ordered by created_at,id
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/AnalysisCandidate'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+  /api/v1/analysis/candidates/{candidate_id}:
+    get:
+      tags: [Analysis]
+      operationId: getAnalysisCandidate
+      summary: Read one canonical candidate (citation, rejection, attempts, routing, history)
+      parameters:
+        - name: candidate_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      responses:
+        '200':
+          description: Analysis candidate
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AnalysisCandidate'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /api/v1/analysis/candidates/{candidate_id}/resubmit:
+    post:
+      tags: [Analysis]
+      operationId: resubmitAnalysisCandidate
+      summary: Resubmit a returned_pending candidate (canonical resubmit; no /fix route)
+      description: |
+        Calls A 0009 ais_resubmit_analysis_candidate with p_expected_attempts optimistic locking.
+        Only returned_pending candidates may be resubmitted; successful correction routes exactly once
+        and bumps attempts; failed correction appends an attempt/events and stays returned_pending.
+        Stale expected_attempts, non-returned_pending status and rolled_back batches are 409 conflict
+        with zero partial writes. Optional citation uses the same UTF-16 exact verifier as create;
+        omitted citation reuses the stored citation. The request does not use idempotency keys.
+      parameters:
+        - name: candidate_id
+          in: path
+          required: true
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AnalysisCandidateResubmitRequest'
+      responses:
+        '200':
+          description: Updated candidate (routed or still returned_pending)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AnalysisCandidate'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+  /api/v1/search:
+    get:
+      tags: [Search]
+      operationId: searchPage
+      summary: Traditional-Chinese full-text/substring search page (A ais_search_page)
+      description: |
+        Calls A 0009 ais_search_page directly (no alternative SQL) and returns its JSONB exactly:
+        {query,total,limit,offset,items}. q is required/non-blank; entity_types is a comma-separated
+        subset of the 12 canonical entity types; limit defaults 20 (1..100); offset defaults 0 (>=0);
+        include_inactive defaults false. Validation failures are 400 validation_error with details[].
+        Ordering and pagination are entirely A's (rank DESC, title ASC, entity_type ASC, entity_id ASC);
+        total counts all matches before pagination even when offset exceeds total.
+      parameters:
+        - name: q
+          in: query
+          required: true
+          schema:
+            type: string
+        - name: entity_types
+          in: query
+          description: Comma-separated entity types (source, source_snapshot, asset_version, character, character_version, appearance_variant, costume, costume_version, vocabulary_entry, model_rule_version, layout_template_version, recipe_snapshot)
+          schema:
+            type: string
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 20
+        - name: offset
+          in: query
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+        - name: include_inactive
+          in: query
+          schema:
+            type: boolean
+            default: false
+      responses:
+        '200':
+          description: Search page JSONB from A
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SearchPage'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+  /api/v1/output-inputs:
+    get:
+      tags: [Analysis]
+      operationId: getOutputInputs
+      summary: Effective output inputs (approved rules + active verified vocabulary) via ais_output_inputs
+      description: |
+        Calls A 0009 ais_output_inputs(p_model) directly. model omitted calls NULL (= all models,
+        response model_applicability null); when present model must be generic/anima/moss/krea2/h3_image,
+        otherwise 400 validation_error. Pending/rejected rules and rolled-back/pending/rejected
+        vocabulary never appear; legacy approved rules with candidate_id NULL remain included under
+        A's model_scope compatibility rules.
+      parameters:
+        - name: model
+          in: query
+          schema:
+            $ref: '#/components/schemas/ModelApplicability'
+      responses:
+        '200':
+          description: Effective output inputs JSONB from A
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OutputInputsResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+  /api/v1/rules:
+    get:
+      tags: [Rules]
+      operationId: listRules
+      summary: Read analysis_rules_api (pending/rejected listed; enabled only when approved and synced)
+      parameters:
+        - name: model
+          in: query
+          schema:
+            $ref: '#/components/schemas/ModelApplicability'
+        - name: enabled_only
+          in: query
+          schema:
+            type: boolean
+            default: false
+      responses:
+        '200':
+          description: Rules from analysis_rules_api ordered by created_at,id
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/RuleRecord'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+  /api/v1/rules/{rule_id}:
+    get:
+      tags: [Rules]
+      operationId: getRule
+      summary: Read one rule/template version from analysis_rules_api
+      parameters:
+        - $ref: '#/components/parameters/RuleId'
+      responses:
+        '200':
+          description: RuleRecord (legacy nullable fields preserved; enabled derived by A)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RuleRecord'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
   /api/v1/analysis/submissions:
     post:
       tags: [Analysis]
@@ -1139,6 +1569,470 @@ components:
           format: date-time
         approved_by:
           type: [string, 'null']
+    AnalysisBatchRollback:
+      type: object
+      additionalProperties: false
+      required: [rolled_back_at, rolled_back_by, reason, vocabulary_entry_ids]
+      properties:
+        rolled_back_at:
+          type: [string, 'null']
+          format: date-time
+        rolled_back_by:
+          type: [string, 'null']
+        reason:
+          type: [string, 'null']
+        vocabulary_entry_ids:
+          type: array
+          items:
+            type: string
+            format: uuid
+    AnalysisBatch:
+      type: object
+      additionalProperties: false
+      required: [id, batch_code, mode, status, label, rollback, created_at, updated_at, completed_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        batch_code:
+          type: string
+        mode:
+          type: string
+          enum: [manual, immediate, background]
+        status:
+          $ref: '#/components/schemas/AnalysisBatchStatus'
+        label:
+          type: [string, 'null']
+        rollback:
+          oneOf:
+            - $ref: '#/components/schemas/AnalysisBatchRollback'
+            - type: 'null'
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+        completed_at:
+          type: [string, 'null']
+          format: date-time
+    AnalysisBatchCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [mode]
+      properties:
+        mode:
+          type: string
+          enum: [manual, immediate, background]
+        label:
+          type: [string, 'null']
+          maxLength: 200
+        idempotency_key:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: Optional idempotency key; request_hash is computed server-side from canonical mode+label and the key is never echoed.
+    CitationLocator:
+      type: object
+      additionalProperties: true
+      properties:
+        start:
+          type: number
+          description: Inclusive UTF-16 code-unit offset.
+        end:
+          type: number
+          description: Exclusive UTF-16 code-unit offset.
+    CitationRecord:
+      type: object
+      additionalProperties: false
+      required: [quote, locator]
+      properties:
+        quote:
+          type: [string, 'null']
+        locator:
+          oneOf:
+            - $ref: '#/components/schemas/CitationLocator'
+            - type: 'null'
+    AnalysisProvenance:
+      type: object
+      additionalProperties: false
+      required: [mode, endpoint_label, model, config_version, called_at]
+      properties:
+        mode:
+          type: string
+          enum: [manual, llm]
+        endpoint_label:
+          type: [string, 'null']
+        model:
+          type: [string, 'null']
+        config_version:
+          type: [string, 'null']
+        called_at:
+          type: [string, 'null']
+    RejectionDetail:
+      type: object
+      additionalProperties: true
+      required: [code, message]
+      properties:
+        code:
+          type: string
+          enum: [citation_missing, locator_invalid, locator_out_of_range, quote_mismatch]
+        message:
+          type: string
+        locator:
+          oneOf:
+            - $ref: '#/components/schemas/CitationLocator'
+            - type: 'null'
+        expected_quote:
+          type: [string, 'null']
+        actual_excerpt:
+          type: [string, 'null']
+        first_mismatch_offset:
+          type: integer
+        source_offset:
+          type: integer
+        line:
+          type: integer
+        column:
+          type: integer
+        source_length:
+          type: integer
+    CandidateRouting:
+      type: object
+      additionalProperties: false
+      required: [target]
+      properties:
+        target:
+          type: string
+          enum: [none, vocabulary, rule]
+        vocabulary_entry_id:
+          type: string
+          format: uuid
+        rule_id:
+          type: string
+          format: uuid
+    CandidateHistoryEvent:
+      type: object
+      additionalProperties: false
+      required: [at, type]
+      properties:
+        at:
+          type: string
+          format: date-time
+        type:
+          type: string
+          enum:
+            - created
+            - verified
+            - returned_pending
+            - resubmitted
+            - routed_vocabulary
+            - routed_rule
+            - approved
+            - rejected
+    AnalysisCandidate:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - snapshot_id
+        - batch_id
+        - kind
+        - name
+        - content
+        - model_applicability
+        - citation
+        - provenance
+        - status
+        - rejection
+        - attempts
+        - routing
+        - history
+        - created_at
+        - updated_at
+      properties:
+        id:
+          type: string
+          format: uuid
+        snapshot_id:
+          type: string
+          format: uuid
+        batch_id:
+          type: string
+          format: uuid
+        kind:
+          $ref: '#/components/schemas/CandidateKind'
+        name:
+          type: string
+        content:
+          type: string
+        model_applicability:
+          type: array
+          items:
+            $ref: '#/components/schemas/ModelApplicability'
+        citation:
+          $ref: '#/components/schemas/CitationRecord'
+        provenance:
+          $ref: '#/components/schemas/AnalysisProvenance'
+        status:
+          $ref: '#/components/schemas/CandidateStatus'
+        rejection:
+          oneOf:
+            - $ref: '#/components/schemas/RejectionDetail'
+            - type: 'null'
+        attempts:
+          type: integer
+          minimum: 1
+        routing:
+          $ref: '#/components/schemas/CandidateRouting'
+        history:
+          type: array
+          items:
+            $ref: '#/components/schemas/CandidateHistoryEvent'
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    AnalysisCandidateCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [snapshot_id, kind, name, content, model_applicability]
+      properties:
+        snapshot_id:
+          type: string
+          format: uuid
+        batch_id:
+          type: [string, 'null']
+          format: uuid
+        kind:
+          $ref: '#/components/schemas/CandidateKind'
+        name:
+          type: string
+          minLength: 1
+          maxLength: 500
+        content:
+          type: string
+          minLength: 1
+          maxLength: 100000
+        model_applicability:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          items:
+            $ref: '#/components/schemas/ModelApplicability'
+        citation:
+          oneOf:
+            - $ref: '#/components/schemas/CitationRecord'
+            - type: 'null'
+          description: Optional; malformed/missing quotes or locators are verified as returned_pending (not 400).
+        provenance:
+          oneOf:
+            - $ref: '#/components/schemas/AnalysisProvenance'
+            - type: 'null'
+          description: Omitted/null normalizes to manual with null LLM fields; llm requires all four LLM fields; credential-like keys/values rejected 400.
+        idempotency_key:
+          type: string
+          minLength: 1
+          maxLength: 128
+          description: Optional key scoped to analysis_candidate:create:<snapshot_id>; request_hash is server-computed and key is never echoed.
+    AnalysisCandidateResubmitRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        citation:
+          oneOf:
+            - $ref: '#/components/schemas/CitationRecord'
+            - type: 'null'
+        expected_attempts:
+          type: [integer, 'null']
+          minimum: 0
+    VocabularyOutputEntry:
+      type: object
+      additionalProperties: false
+      required: [id, candidate_id, snapshot_id, batch_id, term, definition, model_applicability, active, rolled_back_at, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        candidate_id:
+          type: [string, 'null']
+          format: uuid
+        snapshot_id:
+          type: string
+          format: uuid
+        batch_id:
+          type: string
+          format: uuid
+        term:
+          type: string
+        definition:
+          type: string
+        model_applicability:
+          type: array
+          items:
+            $ref: '#/components/schemas/ModelApplicability'
+        active:
+          type: boolean
+        rolled_back_at:
+          type: [string, 'null']
+          format: date-time
+        created_at:
+          type: string
+          format: date-time
+    RuleRecord:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - candidate_id
+        - snapshot_id
+        - batch_id
+        - kind
+        - name
+        - content
+        - model_applicability
+        - model_scope
+        - status
+        - enabled
+        - approved_by
+        - approved_at
+        - rejected_by
+        - rejected_at
+        - rejection_reason
+        - created_at
+        - updated_at
+      properties:
+        id:
+          type: string
+          format: uuid
+        candidate_id:
+          type: [string, 'null']
+          format: uuid
+        snapshot_id:
+          type: [string, 'null']
+          format: uuid
+        batch_id:
+          type: [string, 'null']
+          format: uuid
+        kind:
+          $ref: '#/components/schemas/RuleType'
+        name:
+          type: string
+        content:
+          type: string
+        model_applicability:
+          type: [array, 'null']
+          items:
+            $ref: '#/components/schemas/ModelApplicability'
+        model_scope:
+          type: [string, 'null']
+        status:
+          $ref: '#/components/schemas/ApprovalStatus'
+        enabled:
+          type: boolean
+        approved_by:
+          type: [string, 'null']
+        approved_at:
+          type: [string, 'null']
+          format: date-time
+        rejected_by:
+          type: [string, 'null']
+        rejected_at:
+          type: [string, 'null']
+          format: date-time
+        rejection_reason:
+          type: [string, 'null']
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    OutputInputsResponse:
+      type: object
+      additionalProperties: false
+      required: [model_applicability, vocabulary, rules]
+      properties:
+        model_applicability:
+          oneOf:
+            - $ref: '#/components/schemas/ModelApplicability'
+            - type: 'null'
+        vocabulary:
+          type: array
+          items:
+            $ref: '#/components/schemas/VocabularyOutputEntry'
+        rules:
+          type: array
+          items:
+            $ref: '#/components/schemas/RuleRecord'
+    SearchItem:
+      type: object
+      additionalProperties: true
+      required:
+        - entity_type
+        - entity_id
+        - asset_version_id
+        - source_snapshot_id
+        - source_version_no
+        - title
+        - snippet
+        - source_info
+        - rank
+        - matched_by
+        - is_active
+        - metadata
+      properties:
+        entity_type:
+          type: string
+        entity_id:
+          type: string
+          format: uuid
+        asset_version_id:
+          type: [string, 'null']
+          format: uuid
+        source_snapshot_id:
+          type: [string, 'null']
+          format: uuid
+        source_version_no:
+          type: [integer, 'null']
+        title:
+          type: [string, 'null']
+        snippet:
+          type: [string, 'null']
+        source_info:
+          type: [object, 'null']
+        rank:
+          type: number
+        matched_by:
+          type: string
+          enum: [fts, substring, fts+substring]
+        is_active:
+          type: boolean
+        metadata:
+          type: [object, 'null']
+    SearchPage:
+      type: object
+      additionalProperties: false
+      required: [query, total, limit, offset, items]
+      properties:
+        query:
+          type: string
+        total:
+          type: integer
+          minimum: 0
+        limit:
+          type: integer
+          minimum: 1
+          maximum: 100
+        offset:
+          type: integer
+          minimum: 0
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/SearchItem'
     SourceCategory:
       type: string
       enum: [personal_prompt, official_skill, community_skill]

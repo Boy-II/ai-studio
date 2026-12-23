@@ -3,21 +3,21 @@ import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { createTestDatabase, runPsql } from './helpers.ts';
 
-describe('A-group data layer p0/data 58645f1 AC04-AC06 verification', () => {
-  it('applies the formal p0-data 0000-0008 migrations and fixtures on an isolated database and passes AC04, AC05, AC06 SQL suites', async () => {
+describe('A-group data layer p0/data 6a84f37 AC04-AC06 verification', () => {
+  it('applies the formal p0-data 0000-0009 migrations and fixtures on an isolated database and passes AC04, AC05, AC06 SQL suites', async () => {
     const db = await createTestDatabase();
     const dbDir = process.env.AI_STUDIO_TEST_P0_DATA_DB_DIR;
     const commit = process.env.AI_STUDIO_TEST_P0_DATA_COMMIT;
     const expected0006Sha = process.env.AI_STUDIO_TEST_0006_UP_SHA256;
     assert.ok(dbDir, 'AI_STUDIO_TEST_P0_DATA_DB_DIR must be set by test/run-tests.ts');
-    assert.equal(commit, '58645f158452b5d3a50556f371a272799cfdce85');
+    assert.equal(commit, '6a84f37764ab57aac733fc5dc49da761c5cf0200');
     assert.equal(expected0006Sha, '45ff32c703735bafacabac047e8edd3a7594d2faddb651b278ccfb2fde7ffc9f');
 
     const migrations = runPsql(db.adminConninfo, [
       '-Atc',
       'SELECT count(*) FROM schema_migrations'
     ]);
-    assert.equal(Number(migrations.stdout.trim()), 9);
+    assert.equal(Number(migrations.stdout.trim()), 10);
     const row0006 = runPsql(db.adminConninfo, [
       '-Atc',
       "SELECT checksum FROM schema_migrations WHERE migration = '0006_scenes_instances'"
@@ -33,6 +33,16 @@ describe('A-group data layer p0/data 58645f1 AC04-AC06 verification', () => {
       "SELECT checksum FROM schema_migrations WHERE migration = '0008_vocabulary_rollback_security'"
     ]);
     assert.equal(row0008.stdout.trim(), 'e56a4c12a244b829aa2a7212c48dac2141bbbac0cbde87a1c371bf23d967e163');
+    const row0009 = runPsql(db.adminConninfo, [
+      '-Atc',
+      "SELECT checksum FROM schema_migrations WHERE migration = '0009_analysis_candidate_persistence'"
+    ]);
+    assert.equal(row0009.stdout.trim(), 'fd608aa4846a5ebe6fe472b68e2e678e3928eb3d6544a1971d0ea6fceaa310bb');
+    const analysisObjects = runPsql(db.adminConninfo, [
+      '-Atc',
+      "SELECT to_regclass('public.analysis_batches')::text || ',' || to_regclass('public.analysis_candidates_api')::text || ',' || (to_regprocedure('public.ais_search_page(text,text[],integer,integer,boolean)') IS NOT NULL)::text"
+    ]);
+    assert.equal(analysisObjects.stdout.trim(), 'analysis_batches,analysis_candidates_api,true');
     const objects = runPsql(db.adminConninfo, [
       '-Atc',
       "SELECT to_regclass('public.scenes')::text || ',' || to_regclass('public.scene_instances')::text || ',' || (to_regclass('public.model_rule_versions') IS NOT NULL)::text"

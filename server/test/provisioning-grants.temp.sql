@@ -2,16 +2,17 @@
 --
 -- Order:
 --   db/provisioning/roles.sql (superuser)
---   -> migrations 0000-0008 run as ai_studio_owner
+--   -> migrations 0000-0009 run as ai_studio_owner
 --   -> (optional fixtures/seeds as ai_studio_owner)
 --   -> db/provisioning/grants.sql (ai_studio_owner preferred, or superuser)
 --
 -- Idempotent: first revokes ALL privileges from ai_studio_app and ai_studio_approver on
 -- every public table/view/matview/sequence/routine, then grants only the exact allowlist.
 -- PUBLIC defaults on non-approval helper functions are intentionally left as created by the
--- migrations (SECURITY INVOKER); 0007 revoked approve/reject from PUBLIC, and 0008 revoked
--- ais_rollback_vocabulary_batch from PUBLIC; those five functions are granted only to
--- ai_studio_approver.
+-- migrations (SECURITY INVOKER); 0007 revoked approve/reject from PUBLIC, 0008/0009 revoked
+-- ais_rollback_vocabulary_batch from PUBLIC, and 0009 revoked the new analysis lifecycle/read
+-- functions from PUBLIC; those governance functions are granted only to ai_studio_approver,
+-- and the 0009 lifecycle/read functions only to ai_studio_app.
 --
 -- Non-migration trigger hardening (approved for least privilege, no migration files changed):
 --   1) ais_asset_version_source_search_trigger() is SECURITY DEFINER with a fixed search_path.
@@ -99,7 +100,16 @@ GRANT SELECT ON TABLE
   public.character_costumes,
   public.scenes,
   public.scene_instances,
-  public.search_documents
+  public.search_documents,
+  public.schema_migrations,
+  public.analysis_batches,
+  public.analysis_candidates,
+  public.analysis_citation_attempts,
+  public.analysis_candidate_events,
+  public.analysis_batches_api,
+  public.analysis_candidates_api,
+  public.analysis_vocabulary_entries_api,
+  public.analysis_rules_api
   TO ai_studio_app;
 
 GRANT INSERT ON TABLE
@@ -136,6 +146,36 @@ GRANT DELETE ON TABLE
 GRANT EXECUTE ON FUNCTION public.ais_add_character_version(uuid, text, text, text, uuid)
   TO ai_studio_app;
 
+-- 0009 analysis lifecycle/read functions (SECURITY DEFINER, fixed search_path,
+-- PUBLIC revoked by migration). App holds only SELECT on analysis tables/read views
+-- plus EXECUTE on these lifecycle/read functions; governance approve/reject/rollback
+-- are NOT granted to app (approver only).
+REVOKE EXECUTE ON FUNCTION public.ais_create_analysis_batch(text, text, text, text) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION public.ais_complete_analysis_batch(uuid) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION public.ais_fail_analysis_batch(uuid) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION public.ais_create_analysis_candidate(uuid, text, text, text, text[], jsonb, boolean, uuid, jsonb, jsonb, text, text) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION public.ais_resubmit_analysis_candidate(uuid, boolean, jsonb, integer, jsonb) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION public.ais_effective_vocabulary_entries(text) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION public.ais_output_inputs(text) FROM PUBLIC;
+REVOKE EXECUTE ON FUNCTION public.ais_search_page(text, text[], integer, integer, boolean) FROM PUBLIC;
+
+GRANT EXECUTE ON FUNCTION public.ais_create_analysis_batch(text, text, text, text)
+  TO ai_studio_app;
+GRANT EXECUTE ON FUNCTION public.ais_complete_analysis_batch(uuid)
+  TO ai_studio_app;
+GRANT EXECUTE ON FUNCTION public.ais_fail_analysis_batch(uuid)
+  TO ai_studio_app;
+GRANT EXECUTE ON FUNCTION public.ais_create_analysis_candidate(uuid, text, text, text, text[], jsonb, boolean, uuid, jsonb, jsonb, text, text)
+  TO ai_studio_app;
+GRANT EXECUTE ON FUNCTION public.ais_resubmit_analysis_candidate(uuid, boolean, jsonb, integer, jsonb)
+  TO ai_studio_app;
+GRANT EXECUTE ON FUNCTION public.ais_effective_vocabulary_entries(text)
+  TO ai_studio_app;
+GRANT EXECUTE ON FUNCTION public.ais_output_inputs(text)
+  TO ai_studio_app;
+GRANT EXECUTE ON FUNCTION public.ais_search_page(text, text[], integer, integer, boolean)
+  TO ai_studio_app;
+
 -- ---------------------------------------------------------------------------
 -- 3. ai_studio_approver: governance role. Read-only rules/templates/events/
 --    active views and vocabulary tables (SELECT only; 0008 rollback is
@@ -160,7 +200,8 @@ GRANT SELECT ON TABLE
 GRANT SELECT ON TABLE
   public.vocabulary_batches,
   public.vocabulary_entries,
-  public.vocabulary_effective_events
+  public.vocabulary_effective_events,
+  public.schema_migrations
   TO ai_studio_approver;
 
 GRANT EXECUTE ON FUNCTION public.ais_approve_model_rule_version(uuid, text, text)

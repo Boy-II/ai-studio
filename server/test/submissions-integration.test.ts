@@ -14,7 +14,7 @@ const cServicePath =
   resolve(testDir, '../../../p0-analysis/analysis/src/service.ts');
 if (!existsSync(cServicePath)) {
   throw new Error(
-    `C 022d83d AnalysisService not found at ${cServicePath}; set AI_STUDIO_P0_ANALYSIS_SERVICE to the p0-analysis/analysis/src/service.ts path`
+    `C c11a790 AnalysisService not found at ${cServicePath}; set AI_STUDIO_P0_ANALYSIS_SERVICE to the p0-analysis/analysis/src/service.ts path`
   );
 }
 const { AnalysisService } = (await import(pathToFileURL(cServicePath).href)) as {
@@ -133,15 +133,15 @@ function cSourceInput(source: any, snapshot: any): Record<string, any> {
   };
 }
 
-function cBaselineEligibility(source: any, snapshot: any): {
+async function cBaselineEligibility(source: any, snapshot: any): Promise<{
   selected_local_endpoint_send_eligible: boolean;
   selected_cloud_endpoint_send_eligible: boolean;
   redistribution_status: string;
-} {
+}> {
   const captured = snapshot.captured_source;
   const service = new AnalysisService();
-  const cSource = service.create_source(cSourceInput(source, snapshot));
-  const cSnapshot = service.create_snapshot({
+  const cSource = await service.create_source(cSourceInput(source, snapshot));
+  const cSnapshot = await service.create_snapshot({
     source_id: cSource.id,
     content: snapshot.raw_text
   });
@@ -278,7 +278,7 @@ describe('analysis submissions B+C+PG+loopback stub integration', () => {
     cloudStub.setStatus(200);
   });
 
-  it('enforces single-item eligibility for all categories, third-party non-inheritance, and C 022d83d baseline', async () => {
+  it('enforces single-item eligibility for all categories, third-party non-inheritance, and C c11a790 baseline', async () => {
     const categories: Array<'personal_prompt' | 'official_skill' | 'community_skill'> = [
       'personal_prompt',
       'official_skill',
@@ -373,7 +373,7 @@ describe('analysis submissions B+C+PG+loopback stub integration', () => {
 
     // Unconfirmed manual: all 3 categories local allowed, cloud blocked zero call or fallback.
     for (const item of unconfirmedItems) {
-      const cEligibility = cBaselineEligibility(item.source, item.snapshot);
+      const cEligibility = await cBaselineEligibility(item.source, item.snapshot);
       assert.deepEqual(cEligibility, expectedEligibility(item.source));
       assert.deepEqual(cEligibility, {
         selected_local_endpoint_send_eligible: true,
@@ -421,7 +421,7 @@ describe('analysis submissions B+C+PG+loopback stub integration', () => {
 
     // Confirmed manual: all 3 categories local+cloud eligible.
     for (const item of confirmedItems) {
-      const cEligibility = cBaselineEligibility(item.source, item.snapshot);
+      const cEligibility = await cBaselineEligibility(item.source, item.snapshot);
       assert.deepEqual(cEligibility, {
         selected_local_endpoint_send_eligible: true,
         selected_cloud_endpoint_send_eligible: true,
@@ -449,7 +449,7 @@ describe('analysis submissions B+C+PG+loopback stub integration', () => {
       [thirdNotEvaluated, 'not_evaluated'],
       [thirdRawTrue, 'denied']
     ] as const) {
-      const cEligibility = cBaselineEligibility(item.source, item.snapshot);
+      const cEligibility = await cBaselineEligibility(item.source, item.snapshot);
       assert.deepEqual(cEligibility, {
         selected_local_endpoint_send_eligible: true,
         selected_cloud_endpoint_send_eligible: true,
@@ -523,7 +523,7 @@ describe('analysis submissions B+C+PG+loopback stub integration', () => {
     const sourceRead = await request(server.baseUrl, 'GET', `/api/v1/sources/${base.source.id}`);
     assert.equal(sourceRead.status, 200, sourceRead.text);
 
-    const cEligibility = cBaselineEligibility(base.source, snapshotRead.json);
+    const cEligibility = await cBaselineEligibility(base.source, snapshotRead.json);
     assert.deepEqual(cEligibility, {
       selected_local_endpoint_send_eligible: true,
       selected_cloud_endpoint_send_eligible: true,
@@ -599,7 +599,7 @@ describe('analysis submissions B+C+PG+loopback stub integration', () => {
     for (const item of items) {
       assert.deepEqual(
         cloudMixed.json.results.find((r: any) => r.item_id === item.label).eligibility,
-        cBaselineEligibility(item.source, item.snapshot)
+        await cBaselineEligibility(item.source, item.snapshot)
       );
     }
     assert.equal(cloudStub.requests.length, 2);
@@ -800,7 +800,7 @@ describe('analysis submissions B+C+PG+loopback stub integration', () => {
       allows_redistribution: true
     });
 
-    const cEligibility = cBaselineEligibility(item.source, snapshotNow.json);
+    const cEligibility = await cBaselineEligibility(item.source, snapshotNow.json);
     assert.deepEqual(cEligibility, {
       selected_local_endpoint_send_eligible: true,
       selected_cloud_endpoint_send_eligible: true,
