@@ -33,12 +33,14 @@ interface LoopbackStub {
   url: string;
   requests: StubRequest[];
   setStatus(status: number): void;
+  setItemStatus(itemId: string, status: number): void;
   reset(): void;
   close(): Promise<void>;
 }
 
 async function startLoopbackStub(kind: 'local' | 'cloud'): Promise<LoopbackStub> {
   let status = 200;
+  const itemStatuses = new Map<string, number>();
   const requests: StubRequest[] = [];
   const server: Server = createServer((req, res) => {
     const chunks: Buffer[] = [];
@@ -58,8 +60,11 @@ async function startLoopbackStub(kind: 'local' | 'cloud'): Promise<LoopbackStub>
         body: parsed,
         rawBody
       });
-      const payload = JSON.stringify({ ok: status >= 200 && status < 300, stub: kind });
-      res.statusCode = status;
+      const itemStatus =
+        parsed && typeof parsed.item_id === 'string' ? itemStatuses.get(parsed.item_id) : undefined;
+      const responseStatus = itemStatus ?? status;
+      const payload = JSON.stringify({ ok: responseStatus >= 200 && responseStatus < 300, stub: kind });
+      res.statusCode = responseStatus;
       res.setHeader('Content-Type', 'application/json');
       res.setHeader('Content-Length', Buffer.byteLength(payload, 'utf8').toString());
       res.end(payload);
@@ -73,8 +78,12 @@ async function startLoopbackStub(kind: 'local' | 'cloud'): Promise<LoopbackStub>
     setStatus(next: number) {
       status = next;
     },
+    setItemStatus(itemId: string, next: number) {
+      itemStatuses.set(itemId, next);
+    },
     reset() {
       requests.length = 0;
+      itemStatuses.clear();
     },
     async close() {
       await new Promise<void>((resolveClose, rejectClose) =>
@@ -188,7 +197,7 @@ async function insertLegacyFrozenSnapshot(
   capturedSource: Record<string, unknown>,
   rawText: string
 ): Promise<BItem> {
-  const inserted = await server.api.db.query(
+  const inserted = await server.adminDb.query(
     `INSERT INTO source_snapshots
        (source_id, version_no, raw_title, raw_content, captured_by, metadata, captured_source)
      VALUES (
@@ -623,6 +632,143 @@ describe('analysis submissions B+C+PG+loopback stub integration', () => {
     );
   });
 
+  it('mixed batch isolates one per-item endpoint failure while other items are sent', async () => {
+    const a = await createBItem(server.baseUrl, 'partial-failure-a', {
+      category: 'personal_prompt',
+      confirmed: true
+    });
+    const b = await createBItem(server.baseUrl, 'partial-failure-b', {
+      category: 'official_skill',
+      confirmed: true
+    });
+    const c = await createBItem(server.baseUrl, 'partial-failure-c', {
+      category: 'community_skill',
+      confirmed: true
+    });
+    localStub.setItemStatus('partial-failure-b', 500);
+    const submitted = await request(server.baseUrl, 'POST', '/api/v1/analysis/submissions', {
+      endpoint_kind: 'local',
+      endpoint_label: 'stub-local',
+      items: [a, b, c].map((item) => ({
+        item_id: item.label,
+        source_id: item.source.id,
+        snapshot_id: item.snapshot.id
+      }))
+    });
+    assert.equal(submitted.status, 200, submitted.text);
+    assert.equal(submitted.json.sent_count, 2);
+    assert.equal(submitted.json.failed_count, 1);
+    assert.equal(submitted.json.blocked_count, 0);
+    assert.deepEqual(
+      submitted.json.results.map((r: any) => [r.item_id, r.status, r.endpoint_call_attempted, r.error]),
+      [
+        ['partial-failure-a', 'sent', true, null],
+        ['partial-failure-b', 'failed', true, 'endpoint_error'],
+        ['partial-failure-c', 'sent', true, null]
+      ]
+    );
+    assert.equal(localStub.requests.length, 3, 'each item is attempted exactly once (no retry)');
+    assert.equal(cloudStub.requests.length, 0, 'no fallback to cloud');
+    for (const item of [a, b, c]) {
+      const payloads = localStub.requests.filter((r) => r.body.item_id === item.label);
+      assert.equal(payloads.length, 1);
+      assert.equal(payloads[0]!.body.content, item.snapshot.raw_text);
+      assertMinimalPayload(payloads[0]!.body, item, 'local', 'stub-local');
+    }
+    const otherItems = [a, c];
+    const failedResult = submitted.json.results.find((r: any) => r.item_id === b.label);
+    const failedResultText = JSON.stringify(failedResult);
+    for (const other of otherItems) {
+      for (const value of [other.label, other.source.id, other.snapshot.id, other.snapshot.raw_text]) {
+        assert.equal(
+          failedResultText.includes(value),
+          false,
+          `failed item result must not contain other item data ${value}`
+        );
+      }
+    }
+    for (const item of [a, b, c]) {
+      assert.equal(submitted.text.includes(item.snapshot.raw_text), false);
+    }
+    const bPayload = localStub.requests.find((r) => r.body.item_id === b.label)!.body;
+    for (const other of otherItems) {
+      assert.equal(JSON.stringify(bPayload).includes(other.snapshot.raw_text), false);
+      assert.equal(JSON.stringify(bPayload).includes(other.source.id), false);
+      assert.equal(JSON.stringify(bPayload).includes(other.snapshot.id), false);
+    }
+  });
+
+  it('mixed batch with one request-level 404 or 422 item makes zero calls to both endpoints and leaks no item content', async () => {
+    const a = await createBItem(server.baseUrl, 'batch-error-a', {
+      category: 'personal_prompt',
+      confirmed: true
+    });
+    const b = await createBItem(server.baseUrl, 'batch-error-b', {
+      category: 'official_skill',
+      confirmed: true
+    });
+    const c = await createBItem(server.baseUrl, 'batch-error-c', {
+      category: 'community_skill',
+      confirmed: true
+    });
+    const items = [a, b, c];
+    const requestItems = items.map((item) => ({
+      item_id: item.label,
+      source_id: item.source.id,
+      snapshot_id: item.snapshot.id
+    }));
+
+    const missing404 = await request(server.baseUrl, 'POST', '/api/v1/analysis/submissions', {
+      endpoint_kind: 'local',
+      endpoint_label: 'stub-local',
+      items: [
+        requestItems[0],
+        {
+          item_id: 'batch-error-missing',
+          source_id: b.source.id,
+          snapshot_id: '00000000-0000-4000-8000-000000000000'
+        },
+        requestItems[2]
+      ]
+    });
+    assert.equal(missing404.status, 404, missing404.text);
+    assert.equal(missing404.json.error.code, 'item_not_found');
+    assert.equal(localStub.requests.length, 0, '404 in mixed batch must not call local');
+    assert.equal(cloudStub.requests.length, 0, '404 in mixed batch must not call cloud');
+    for (const item of items) {
+      assert.equal(missing404.text.includes(item.snapshot.raw_text), false);
+      assert.equal(missing404.text.includes(item.source.id), false);
+      assert.equal(missing404.text.includes(item.snapshot.id), false);
+    }
+
+    const mismatch422 = await request(server.baseUrl, 'POST', '/api/v1/analysis/submissions', {
+      endpoint_kind: 'cloud',
+      endpoint_label: 'stub-cloud',
+      items: [
+        requestItems[0],
+        {
+          item_id: 'batch-error-mismatch',
+          source_id: b.source.id,
+          snapshot_id: c.snapshot.id
+        },
+        requestItems[1]
+      ]
+    });
+    assert.equal(mismatch422.status, 422, mismatch422.text);
+    assert.equal(mismatch422.json.error.code, 'snapshot_source_mismatch');
+    assert.equal(localStub.requests.length, 0, '422 in mixed batch must not call local');
+    assert.equal(cloudStub.requests.length, 0, '422 in mixed batch must not call cloud');
+    for (const item of items) {
+      assert.equal(mismatch422.text.includes(item.snapshot.raw_text), false);
+      assert.equal(mismatch422.text.includes(item.label), false);
+    }
+    // Only the failing pair's IDs may appear in the error message; unrelated item IDs must not leak.
+    assert.equal(mismatch422.text.includes(a.source.id), false);
+    assert.equal(mismatch422.text.includes(a.snapshot.id), false);
+    assert.equal(mismatch422.text.includes(b.snapshot.id), false);
+    assert.equal(mismatch422.text.includes(c.source.id), false);
+  });
+
   it('uses frozen snapshot captured_source after sources evidence changes; status changes do not affect eligibility', async () => {
     const item = await createBItem(server.baseUrl, 'frozen-evidence', {
       category: 'community_skill',
@@ -634,7 +780,7 @@ describe('analysis submissions B+C+PG+loopback stub integration', () => {
     assert.equal(item.snapshot.captured_source.redistribution_status, 'allowed');
 
     // Mutate mutable sources row to denied; old snapshot frozen allowed; submission must use frozen snapshot.
-    await server.api.db.query(
+    await server.adminDb.query(
       `UPDATE sources SET redistribution_evidence = '{"reference":"later-denied","allows_redistribution":false}'::jsonb
        WHERE id = $1::uuid`,
       [item.source.id]
@@ -672,6 +818,43 @@ describe('analysis submissions B+C+PG+loopback stub integration', () => {
     assert.deepEqual(submitted.json.results[0].eligibility, cEligibility);
     assert.equal(cloudStub.requests.length, 1);
     assertMinimalPayload(cloudStub.requests[0]!.body, item, 'cloud', 'stub-cloud');
+  });
+
+  it('never sends or serializes source_url/source_reference credentials in submission payloads', async () => {
+    const created = await request(server.baseUrl, 'POST', '/api/v1/sources', {
+      title: 'submission-credential-url',
+      category: 'personal_prompt',
+      provider: '柏毅',
+      source_url: 'https://u:p@h/x?api_key=sk-1&token=t&ok=1#access_token=z',
+      source_reference: 'https://u:p@h/ref?api_key=sk-1&token=t&ok=1#access_token=z',
+      raw_text: '必要素材-credential-url'
+    });
+    assert.equal(created.status, 201, created.text);
+    assert.equal(created.json.source.source_url, 'https://h/x?ok=1');
+    assert.equal(created.json.snapshot.captured_source.source_url, 'https://h/x?ok=1');
+
+    const submitted = await request(server.baseUrl, 'POST', '/api/v1/analysis/submissions', {
+      endpoint_kind: 'local',
+      endpoint_label: 'stub-local',
+      items: [
+        {
+          item_id: 'credential-url-item',
+          source_id: created.json.source.id,
+          snapshot_id: created.json.snapshot.id
+        }
+      ]
+    });
+    assert.equal(submitted.status, 200, submitted.text);
+    assert.equal(submitted.json.sent_count, 1);
+    assert.equal(localStub.requests.length, 1);
+    const rawPayload = localStub.requests[0]!.rawBody;
+    for (const secret of ['sk-1', 'u:p', 'access_token', 'token=t', 'token=', 'api_key']) {
+      assert.equal(rawPayload.includes(secret), false, `submission payload must not contain ${secret}`);
+      assert.equal(submitted.text.includes(secret), false, `submission response must not contain ${secret}`);
+    }
+    assert.equal('source_url' in localStub.requests[0]!.body, false);
+    assert.equal('source_reference' in localStub.requests[0]!.body, false);
+    assert.equal(localStub.requests[0]!.body.content, '必要素材-credential-url');
   });
 
   it('rejects request-level errors before any endpoint call and never redirects or falls back on endpoint failure', async () => {

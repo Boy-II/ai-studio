@@ -2,7 +2,7 @@ import { Pool, type PoolClient, type PoolConfig, type QueryResult, type QueryRes
 
 export type Queryable = Pool | PoolClient;
 
-export const PG_SCHEMA_CONTRACT = 'p0/data 79d4629 seven migrations 0000-0006 (public schema)';
+export const PG_SCHEMA_CONTRACT = 'p0/data 14cacc0 eight migrations 0000-0007 (public schema)';
 
 export function createDatabasePool(config: PoolConfig): Pool {
   return new Pool(config);
@@ -13,10 +13,66 @@ export function requireDatabaseUrl(value: string | undefined): string {
   if (!url) {
     throw new Error(
       'DATABASE_URL is required: this server uses PostgreSQL only (no SQLite fallback). ' +
-        'Point it at a dedicated application database created with p0/data 79d4629 migrations 0000-0006.'
+        'Point it at a dedicated application database created with p0/data 14cacc0 migrations 0000-0007.'
     );
   }
   return url;
+}
+
+export interface RoleCheckQueryable {
+  query<R extends QueryResultRow = QueryResultRow>(
+    text: string,
+    values?: unknown[]
+  ): Promise<{ rows: R[] }>;
+}
+
+/**
+ * Startup guard (G blocker 5): the API must connect with a least-privilege
+ * application role. Refuse to start if the current role is superuser, can
+ * bypass RLS, or owns any public-schema relation/table (migration owner).
+ */
+export async function assertLeastPrivilegeDatabaseRole(
+  db: RoleCheckQueryable
+): Promise<void> {
+  const result = await db.query<{
+    rolname: string;
+    rolsuper: boolean;
+    rolbypassrls: boolean;
+    owns_public_relations: boolean;
+  }>(`
+    SELECT r.rolname,
+           r.rolsuper,
+           r.rolbypassrls,
+           EXISTS (
+             SELECT 1
+             FROM pg_class c
+             JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE n.nspname = 'public'
+               AND c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f')
+               AND c.relowner = r.oid
+           ) AS owns_public_relations
+    FROM pg_roles r
+    WHERE r.rolname = current_user
+  `);
+  const role = result.rows[0];
+  if (!role) {
+    throw new Error(
+      'Refusing to start: could not resolve current_user in pg_roles; refusing unknown database role.'
+    );
+  }
+  const violations: string[] = [];
+  if (role.rolsuper) violations.push('rolsuper=true (superuser)');
+  if (role.rolbypassrls) violations.push('rolbypassrls=true (RLS bypass)');
+  if (role.owns_public_relations) {
+    violations.push('owns public-schema tables/relations (migration owner)');
+  }
+  if (violations.length > 0) {
+    throw new Error(
+      `Refusing to start: database role '${role.rolname}' is not a least-privilege application role ` +
+        `(${violations.join('; ')}). Use a dedicated non-superuser, NOBYPASSRLS application role ` +
+        'that owns no tables (e.g. ai_studio_app), and run migrations as ai_studio_owner.'
+    );
+  }
 }
 
 export async function withTransaction<T>(

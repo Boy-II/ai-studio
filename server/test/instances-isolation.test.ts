@@ -333,13 +333,13 @@ describe('scene instance isolation (8 same-character instances)', () => {
     assert.equal(globalB.status, 200);
 
     // Direct DB characters INSERT: only global costume default may pass; linked cross-character rejected.
-    const insertedGlobal = await server.api.db.query(
+    const insertedGlobal = await server.adminDb.query(
       'INSERT INTO characters (name, default_costume_version_id) VALUES ($1, $2::uuid) RETURNING id',
       ['direct-global-default', globalCostume.json.latest_version.id]
     );
     assert.equal(insertedGlobal.rowCount, 1);
     await assert.rejects(
-      server.api.db.query(
+      server.adminDb.query(
         'INSERT INTO characters (name, default_costume_version_id) VALUES ($1, $2::uuid)',
         ['direct-linked-default', linkedCostume.json.latest_version.id]
       ),

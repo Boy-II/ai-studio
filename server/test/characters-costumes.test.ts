@@ -167,14 +167,14 @@ describe('characters, appearance variants, and versioned costumes API', () => {
       assert.equal(response.json.error.code, 'method_not_allowed');
     }
     await assert.rejects(
-      server.api.db.query('UPDATE appearance_variants SET name = $1 WHERE id = $2::uuid', [
+      server.adminDb.query('UPDATE appearance_variants SET name = $1 WHERE id = $2::uuid', [
         '改寫',
         v1.id
       ]),
       /immutable/
     );
     await assert.rejects(
-      server.api.db.query('DELETE FROM appearance_variants WHERE id = $1::uuid', [v1.id]),
+      server.adminDb.query('DELETE FROM appearance_variants WHERE id = $1::uuid', [v1.id]),
       /immutable/
     );
 
@@ -280,14 +280,14 @@ describe('characters, appearance variants, and versioned costumes API', () => {
       assert.equal(response.json.error.code, 'method_not_allowed');
     }
     await assert.rejects(
-      server.api.db.query('UPDATE costume_versions SET description = $1 WHERE id = $2::uuid', [
+      server.adminDb.query('UPDATE costume_versions SET description = $1 WHERE id = $2::uuid', [
         '覆寫舊版',
         v1.id
       ]),
       /immutable/
     );
     await assert.rejects(
-      server.api.db.query('DELETE FROM costume_versions WHERE id = $1::uuid', [v1.id]),
+      server.adminDb.query('DELETE FROM costume_versions WHERE id = $1::uuid', [v1.id]),
       /immutable/
     );
 

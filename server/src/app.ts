@@ -43,6 +43,10 @@ import {
   listScenes,
   updateSceneInstance
 } from './services/instances.ts';
+import {
+  decideRuleVersion,
+  rollbackVocabularyBatch
+} from './services/governance.ts';
 
 export interface ApiApp {
   router: Router;
@@ -163,6 +167,19 @@ export function createApi(options: CreateApiOptions = {}): ApiApp {
 
   router.add('POST', '/api/v1/analysis/submissions', async ({ res, body }) => {
     sendJson(res, 200, await submitAnalysis(pool, body, analysisEndpoints));
+  });
+
+  router.add('POST', '/api/v1/vocabulary-batches/{batch_id}/rollback', async ({ res, params, body }) => {
+    const batchId = validateUuidPathParam(params.batch_id as string, 'batch_id');
+    sendJson(res, 200, await rollbackVocabularyBatch(pool, batchId, body));
+  });
+  router.add('POST', '/api/v1/rules/{rule_id}/approve', async ({ res, params, body }) => {
+    const ruleId = validateUuidPathParam(params.rule_id as string, 'rule_id');
+    sendJson(res, 200, await decideRuleVersion(pool, ruleId, body, 'approve'));
+  });
+  router.add('POST', '/api/v1/rules/{rule_id}/reject', async ({ res, params, body }) => {
+    const ruleId = validateUuidPathParam(params.rule_id as string, 'rule_id');
+    sendJson(res, 200, await decideRuleVersion(pool, ruleId, body, 'reject'));
   });
 
   router.add('POST', '/api/v1/scenes', async ({ res, body }) => {

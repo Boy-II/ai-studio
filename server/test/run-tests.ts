@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -114,6 +114,19 @@ function main(): void {
     );
     started = true;
 
+    // G blocker 5: provision migration owner (ai_studio_owner, NOLOGIN) and
+    // least-privilege app login (ai_studio_app, NOSUPERUSER NOBYPASSRLS).
+    // A's authoritative db/provisioning/roles.sql is pending in p0-data;
+    // until then use the B-only equivalent temporary provisioning file.
+    const tempRolesSql = join(testDir, 'provisioning-roles.temp.sql');
+    const configuredRolesSql = process.env.AI_STUDIO_PROVISIONING_SQL;
+    const rolesSql =
+      configuredRolesSql && existsSync(configuredRolesSql) ? configuredRolesSql : tempRolesSql;
+    run('psql', ['-X', '-v', 'ON_ERROR_STOP=1', '-q', '-f', rolesSql], { env: baseEnv });
+    console.log(
+      `[run-tests] role provisioning: ${rolesSql === tempRolesSql ? 'temporary B equivalent (pending A p0-data db/provisioning/roles.sql)' : rolesSql}`
+    );
+
     const testFiles = readdirSync(testDir)
       .filter((name) => name.endsWith('.test.ts'))
       .sort()
@@ -127,6 +140,8 @@ function main(): void {
         AI_STUDIO_TEST_PGHOST: sock,
         AI_STUDIO_TEST_PGPORT: port,
         AI_STUDIO_TEST_PGUSER: 'postgres',
+        AI_STUDIO_TEST_OWNER_ROLE: 'ai_studio_owner',
+        AI_STUDIO_TEST_APP_ROLE: 'ai_studio_app',
         AI_STUDIO_TEST_P0_DATA_DB_DIR: dbDir,
         AI_STUDIO_TEST_P0_DATA_COMMIT: P0_DATA_COMMIT,
         AI_STUDIO_TEST_0006_UP_SHA256: p0UpSha

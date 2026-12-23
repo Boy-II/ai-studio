@@ -46,7 +46,7 @@ describe('recipe snapshots stay frozen when scene/default costume rows change', 
     });
     assert.equal(instance.status, 201);
 
-    const recipe = await server.api.db.query("INSERT INTO recipes (title) VALUES ('快照配方') RETURNING id");
+    const recipe = await server.adminDb.query("INSERT INTO recipes (title) VALUES ('快照配方') RETURNING id");
     const recipeId = recipe.rows[0].id;
     const frozenInstances = [
       {
@@ -58,7 +58,7 @@ describe('recipe snapshots stay frozen when scene/default costume rows change', 
         panel_index: 0
       }
     ];
-    const snapshot = await server.api.db.query(
+    const snapshot = await server.adminDb.query(
       `INSERT INTO recipe_snapshots
          (recipe_id, version_no, title, instances, layout, prompt_text, snapshot_metadata)
        VALUES ($1::uuid, 1, '快照 v1', $2::jsonb, '{}'::jsonb, 'frozen prompt', '{}'::jsonb)
@@ -66,7 +66,7 @@ describe('recipe snapshots stay frozen when scene/default costume rows change', 
       [recipeId, JSON.stringify(frozenInstances)]
     );
     const snapshotId = snapshot.rows[0].id;
-    await server.api.db.query(
+    await server.adminDb.query(
       `INSERT INTO recipe_snapshot_asset_versions (snapshot_id, asset_version_id, role)
        VALUES ($1::uuid, '30000000-0000-4000-8000-000000000002', 'character')`,
       [snapshotId]

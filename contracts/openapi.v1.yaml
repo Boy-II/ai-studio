@@ -35,6 +35,25 @@ info:
     POST /api/v1/analysis/submissions sends only to configured loopback stubs, per eligible item, with minimal payload
     (no authorization/redistribution/metadata/credentials); blocked cloud items make zero endpoint calls with no fallback.
 
+    Canonical external contract (G blockers 6-8; B owns this OpenAPI):
+    - B owns POST/GET /api/v1/sources with the flat snake_case SourceCreateRequest schema (source_url/source_reference
+      are sanitized before persistence: userinfo, fragment and sensitive query params removed; invalid URLs 400).
+      C's nested acquisition_mode/authorization.self_confirmed shape is not accepted on /api/v1/sources; C HTTP must
+      move to an internal/non-/api/v1 prefix or adopt B's schema and B error envelope. F mock /collections maps to
+      B /sources + /analysis/submissions; F must not send raw source_url credentials.
+    - Unified error envelope: {"error":{"code":<ErrorCode>,"message":string,"details":[{field,code,message}]}};
+      details is always an array (C currently uses an object and invalid_request on 400; F mock details must align).
+    - Canonical enums (A DB authoritative): CandidateKind=vocabulary|model_rule|layout_template (C template ->
+      layout_template); ApprovalStatus=pending_approval|approved|rejected (F pending/returned map to
+      pending_approval/rejected; C adds rejected -> A 0007 reject); VerificationStatus=pending|verified|rejected
+      (F returned -> rejected); CandidateStatus=returned_pending|routed_vocabulary|pending_approval|approved|rejected;
+      VocabularyBatchStatus=active|rolled_back; AnalysisBatchStatus=open|running|completed|failed;
+      ModelApplicability=generic|anima|moss|krea2|h3_image (F adds generic); RuleType=model_rule|layout_template.
+    - Single rollback path: POST /api/v1/vocabulary-batches/{batch_id}/rollback (A README canonical; F
+      /vocabulary_batches/{id}/rollback and C /vocabulary/batches/{id}/rollback must align). Rules decisions use
+      POST /api/v1/rules/{rule_id}/approve and POST /api/v1/rules/{rule_id}/reject (A 0007 ais_approve_* /
+      ais_reject_*); there is deliberately no /api/v1/rules/{rule_id}/return route (F must remove/replace /return).
+
     Shared conventions:
     - All resource identifiers are server-generated UUID strings.
     - All JSON field names use snake_case.
@@ -56,6 +75,7 @@ tags:
   - name: Scenes
   - name: SceneInstances
   - name: Analysis
+  - name: Governance
 paths:
   /api/v1/health:
     get:
@@ -542,6 +562,106 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ErrorResponse'
+  /api/v1/vocabulary-batches/{batch_id}/rollback:
+    post:
+      tags: [Governance]
+      operationId: rollbackVocabularyBatch
+      summary: Roll back a vocabulary batch (indicator-only, idempotent)
+      description: |
+        Canonical single rollback path (A README path; F /vocabulary_batches/{id}/rollback and C
+        /vocabulary/batches/{id}/rollback must align to this path). Calls A ais_rollback_vocabulary_batch
+        (invoker function): disables batch entries and marks the batch rolled_back without deleting rows
+        or altering snapshots; re-calling an already rolled-back batch is idempotent.
+      parameters:
+        - $ref: '#/components/parameters/BatchId'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/VocabularyBatchRollbackRequest'
+      responses:
+        '200':
+          description: Rollback result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VocabularyBatchRollbackResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+  /api/v1/rules/{rule_id}/approve:
+    post:
+      tags: [Governance]
+      operationId: approveRuleVersion
+      summary: Approve a model rule or layout template version (canonical)
+      description: |
+        Canonical approval route mapping A 0007 ais_approve_model_rule_version or
+        ais_approve_layout_template_version (selected by resolving rule_id in model_rule_versions or
+        layout_template_versions). rule_id is the rule/template version UUID. Requires actor; optional reason.
+        Idempotent when already approved; rejected versions conflict 409.
+      parameters:
+        - $ref: '#/components/parameters/RuleId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RuleDecisionRequest'
+      responses:
+        '200':
+          description: Rule/template version approval result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RuleApprovalResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+  /api/v1/rules/{rule_id}/reject:
+    post:
+      tags: [Governance]
+      operationId: rejectRuleVersion
+      summary: Reject a model rule or layout template version (canonical; replaces F /return)
+      description: |
+        Canonical rejection route mapping A 0007 ais_reject_model_rule_version or
+        ais_reject_layout_template_version (selected by resolving rule_id in model_rule_versions or
+        layout_template_versions). approval_status becomes rejected (approved_at/by null); event recorded by
+        the SECURITY DEFINER A function. Requires actor; optional reason. There is intentionally no
+        /api/v1/rules/{rule_id}/return route; F must use /reject.
+      parameters:
+        - $ref: '#/components/parameters/RuleId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RuleDecisionRequest'
+      responses:
+        '200':
+          description: Rule/template version rejection result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RuleApprovalResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
   /api/v1/scenes:
     post:
       tags: [Scenes]
@@ -784,6 +904,21 @@ components:
       schema:
         type: string
         format: uuid
+    BatchId:
+      name: batch_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    RuleId:
+      name: rule_id
+      in: path
+      required: true
+      description: A model_rule_versions.id or layout_template_versions.id UUID (rule/template version id).
+      schema:
+        type: string
+        format: uuid
   responses:
     BadRequest:
       description: Validation error or invalid JSON
@@ -813,6 +948,18 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/ErrorResponse'
+    Forbidden:
+      description: Database role lacks EXECUTE/privilege for the operation (SQLSTATE 42501 mapped to 403 forbidden)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    Conflict:
+      description: State conflict (e.g., approving a rejected version or rejecting an approved version)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
   schemas:
     HealthResponse:
       type: object
@@ -833,6 +980,31 @@ components:
           type: string
         message:
           type: string
+    ErrorCode:
+      type: string
+      description: |
+        Unified top-level B error code set. Common detail codes inside details[].code include
+        invalid_type, invalid_value, invalid_url, invalid_uuid, invalid_enum, invalid_key,
+        invalid_reference, required, too_short, too_long, out_of_range, unknown_field,
+        immutable_field, conflict, legacy_field_not_writable, not_found, unmappable_value.
+      enum:
+        - validation_error
+        - invalid_json
+        - invalid_path_parameter
+        - invalid_request
+        - invalid_credentials
+        - authorization_inheritance_forbidden
+        - not_found
+        - item_not_found
+        - method_not_allowed
+        - payload_too_large
+        - conflict
+        - unmappable_value
+        - unmappable_legacy
+        - snapshot_source_mismatch
+        - forbidden
+        - blocked_pending_dba
+        - internal_error
     ErrorResponse:
       type: object
       additionalProperties: false
@@ -844,13 +1016,105 @@ components:
           required: [code, message, details]
           properties:
             code:
-              type: string
+              $ref: '#/components/schemas/ErrorCode'
             message:
               type: string
             details:
               type: array
               items:
                 $ref: '#/components/schemas/ErrorDetail'
+    CandidateKind:
+      type: string
+      description: Canonical candidate kind (C template maps to layout_template; F already uses layout_template).
+      enum: [vocabulary, model_rule, layout_template]
+    ApprovalStatus:
+      type: string
+      description: Canonical approval status from A 0002/0007 (F pending/returned map to pending_approval/rejected; C adds rejected).
+      enum: [pending_approval, approved, rejected]
+    VerificationStatus:
+      type: string
+      description: Canonical verification status from A vocabulary_entries (F returned maps to rejected).
+      enum: [pending, verified, rejected]
+    CandidateStatus:
+      type: string
+      description: Canonical candidate workflow status (C existing four plus rejected for A 0007 reject mapping).
+      enum: [returned_pending, routed_vocabulary, pending_approval, approved, rejected]
+    VocabularyBatchStatus:
+      type: string
+      description: Canonical vocabulary batch status (A vocabulary_batches check; F matches).
+      enum: [active, rolled_back]
+    AnalysisBatchStatus:
+      type: string
+      description: Canonical analysis batch status (union alignment for C open/running/completed and F running/completed/failed).
+      enum: [open, running, completed, failed]
+    ModelApplicability:
+      type: string
+      description: Canonical model applicability enum including generic (F BaseModelId adds generic; C already matches).
+      enum: [generic, anima, moss, krea2, h3_image]
+    RuleType:
+      type: string
+      description: Canonical rule/template kind (C template maps to layout_template).
+      enum: [model_rule, layout_template]
+    VocabularyBatchRollbackRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        actor:
+          type: string
+          maxLength: 500
+          description: Actor display name; defaults to system when omitted.
+        reason:
+          type: [string, 'null']
+          maxLength: 2000
+    VocabularyBatchRollbackResponse:
+      type: object
+      additionalProperties: false
+      required: [batch_id, batch_code, rolled_back_entry_count, already_rolled_back, rolled_back_at]
+      properties:
+        batch_id:
+          type: string
+          format: uuid
+        batch_code:
+          type: string
+        rolled_back_entry_count:
+          type: integer
+          minimum: 0
+        already_rolled_back:
+          type: boolean
+        rolled_back_at:
+          type: string
+          format: date-time
+    RuleDecisionRequest:
+      type: object
+      additionalProperties: false
+      required: [actor]
+      properties:
+        actor:
+          type: string
+          minLength: 1
+          maxLength: 500
+          description: Approval/rejection actor display name (maps to A p_actor; required non-blank).
+        reason:
+          type: [string, 'null']
+          maxLength: 2000
+    RuleApprovalResponse:
+      type: object
+      additionalProperties: false
+      required: [rule_id, kind, approval_status, approved_at, approved_by]
+      properties:
+        rule_id:
+          type: string
+          format: uuid
+          description: Same rule/template version UUID as the path parameter.
+        kind:
+          $ref: '#/components/schemas/RuleType'
+        approval_status:
+          $ref: '#/components/schemas/ApprovalStatus'
+        approved_at:
+          type: [string, 'null']
+          format: date-time
+        approved_by:
+          type: [string, 'null']
     SourceCategory:
       type: string
       enum: [personal_prompt, official_skill, community_skill]
@@ -1194,8 +1458,16 @@ components:
           type: string
         source_url:
           type: [string, 'null']
+          description: |
+            Optional URL. Sanitized before any persistence/response: userinfo removed, fragment removed,
+            and query parameters whose name matches /(key|token|sig|signature|secret|password|auth|session|cookie|code)/i
+            removed (non-sensitive params such as ok=1 preserved). Unparseable URL returns 400 validation_error
+            with details[].code=invalid_url and writes nothing. Sanitized value is frozen into captured_source.
         source_reference:
           type: [string, 'null']
+          description: |
+            Optional reference string; plain references are preserved. URL-like references (whole value or
+            embedded scheme:// URLs) use the same sanitization/rejection rules as source_url (invalid_url 400).
         authorization_confirmed_by_boyi:
           type: boolean
           default: false

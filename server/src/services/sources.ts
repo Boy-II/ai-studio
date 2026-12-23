@@ -22,6 +22,7 @@ import {
   type RedistributionEvidence,
   type RedistributionStatus
 } from '../mapping.ts';
+import { sanitizeSourceReference, sanitizeUrl } from '../sanitize.ts';
 import {
   assertOnlyKeys,
   expectObject,
@@ -332,9 +333,16 @@ export async function createSource(pool: Pool, rawBody: unknown): Promise<{
   const category = requireCategory(body, 'category');
   const provider = requiredString(body, 'provider', { maxLength: 500 });
   const rawText = requiredString(body, 'raw_text', { maxLength: 5_000_000 });
-  const sourceUrl = optionalNullableString(body, 'source_url', { maxLength: 2000 }) ?? null;
-  const sourceReference =
+  const rawSourceUrl = optionalNullableString(body, 'source_url', { maxLength: 2000 }) ?? null;
+  const rawSourceReference =
     optionalNullableString(body, 'source_reference', { maxLength: 2000 }) ?? null;
+  // Credentials in source_url/source_reference must never be persisted or frozen
+  // into immutable captured_source; sanitize before any database write.
+  const sourceUrl = rawSourceUrl === null ? null : sanitizeUrl(rawSourceUrl, 'source_url');
+  const sourceReference =
+    rawSourceReference === null
+      ? null
+      : sanitizeSourceReference(rawSourceReference, 'source_reference');
   const authorizationConfirmed = optionalBoolean(body, 'authorization_confirmed_by_boyi', false);
   const thirdParty = optionalBoolean(body, 'third_party_auto_fetched', false);
   // C 022d83d / F contract: third-party auto-fetched material must never inherit

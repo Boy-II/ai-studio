@@ -91,6 +91,11 @@ function psqlOk(conninfo: string, args: string[]): RunResult {
   return result;
 }
 
+function ownerConninfo(conninfo: string): string {
+  // Migrations run as ai_studio_owner (NOLOGIN role via startup options), never app/superuser.
+  return `${conninfo} options='-c role=ai_studio_owner'`;
+}
+
 async function createDatabase(
   host: string,
   port: number,
@@ -100,7 +105,7 @@ async function createDatabase(
   const admin = new Client({ host, port, user, database: 'postgres' });
   await admin.connect();
   try {
-    await admin.query(`CREATE DATABASE ${dbName}`);
+    await admin.query(`CREATE DATABASE ${dbName} OWNER ai_studio_owner`);
   } finally {
     await admin.end();
   }
@@ -488,6 +493,10 @@ async function main(): Promise<void> {
     );
     clusterStarted = true;
     log(`disposable cluster started on socket ${sock} port ${port} (no listen_addresses, no pgvector)`);
+    runOk('psql', ['-X', '-v', 'ON_ERROR_STOP=1', '-q', '-f', join(testDir, 'provisioning-roles.temp.sql')], {
+      env: baseEnv
+    });
+    log('temporary B equivalent role provisioning applied (ai_studio_owner NOLOGIN, ai_studio_app least-privilege)');
 
     const host = sock;
     const user = 'postgres';
@@ -497,14 +506,22 @@ async function main(): Promise<void> {
 
     const failConn = await createDatabase(host, portNumber, user, failDbName);
     await assertVectorAbsent(failConn, 'fail-db baseline');
-    const failMigrate = runOk('bash', [join(baselineDir, 'scripts', 'migrate.sh'), 'up', failConn]);
-    log(`fail-db baseline 0000-0005 migrate up: ${failMigrate.stdout.trim().split('\n').slice(-1)[0]}`);
+    const failMigrate = runOk('bash', [
+      join(baselineDir, 'scripts', 'migrate.sh'),
+      'up',
+      ownerConninfo(failConn)
+    ]);
+    log(`fail-db baseline 0000-0005 migrate up (as ai_studio_owner): ${failMigrate.stdout.trim().split('\n').slice(-1)[0]}`);
 
     const mainConn = await createDatabase(host, portNumber, user, baselineDbName);
     await assertVectorAbsent(mainConn, 'fresh main DB');
-    const formalMigrate = runOk('bash', [join(dbDir, 'scripts', 'migrate.sh'), 'up', mainConn]);
-    log(`formal p0-data 0000-0007 migrate up (psql -1 per migration):\n${formalMigrate.stdout.trim()}`);
-    const seedLoad = psqlOk(mainConn, ['-f', join(dbDir, 'seeds', 'test_data.sql')]);
+    const formalMigrate = runOk('bash', [
+      join(dbDir, 'scripts', 'migrate.sh'),
+      'up',
+      ownerConninfo(mainConn)
+    ]);
+    log(`formal p0-data 0000-0007 migrate up (psql -1 per migration, as ai_studio_owner):\n${formalMigrate.stdout.trim()}`);
+    const seedLoad = psqlOk(ownerConninfo(mainConn), ['-f', join(dbDir, 'seeds', 'test_data.sql')]);
     assert.equal(seedLoad.status, 0);
     log(`p0/data ${P0_DATA_COMMIT} fixtures loaded`);
 
@@ -526,7 +543,11 @@ async function main(): Promise<void> {
       );
     }
     log(`schema_migrations has all 8 formal migrations; 0006 checksum=${row0006.checksum}, 0007 checksum=${row0007.checksum}`);
-    const statusUp = runOk('bash', [join(dbDir, 'scripts', 'migrate.sh'), 'status', mainConn]);
+    const statusUp = runOk('bash', [
+      join(dbDir, 'scripts', 'migrate.sh'),
+      'status',
+      ownerConninfo(mainConn)
+    ]);
     log(`migrate status after formal up:\n${statusUp.stdout.trim()}`);
     for (const migrationName of Object.keys(EXPECTED_MIGRATION_UP_SHA256)) {
       assert.match(statusUp.stdout, new RegExp(`${migrationName}\\s+applied`));
@@ -554,7 +575,7 @@ async function main(): Promise<void> {
     await runAcSuites(dbDir, mainConn, 'first up');
 
     // Partial rollback: 0007 down transactionally, delete only 0007 migration row.
-    const downPartial = psqlOk(mainConn, [
+    const downPartial = psqlOk(ownerConninfo(mainConn), [
       '-1',
       '-f',
       down0007Path,
@@ -568,20 +589,32 @@ async function main(): Promise<void> {
     const rowsAfterPartialDown = await migrationRows(client);
     assert.deepEqual(rowsAfterPartialDown, baseline0000to0006Migrations, '0000-0006 migration checksums/rows changed after 0007 down');
     assertFixtureHashesEqual(await fixtureHashes(client), baselineFixtureHashes, 'after 0007 partial down');
-    const statusPartial = runOk('bash', [join(dbDir, 'scripts', 'migrate.sh'), 'status', mainConn]);
+    const statusPartial = runOk('bash', [
+      join(dbDir, 'scripts', 'migrate.sh'),
+      'status',
+      ownerConninfo(mainConn)
+    ]);
     assert.match(statusPartial.stdout, /0007_approval_integrity\s+pending/);
     log(`formal 0007 partial down verified: 0007 triggers/functions/SECURITY DEFINER gone; 0000-0006 checksums, 0006 objects and fixture data unchanged\n${statusPartial.stdout.trim()}`);
     await assertVectorAbsent(mainConn, 'after 0007 partial down');
 
     // Re-apply 0007 and run AC again.
-    const upAgain = runOk('bash', [join(dbDir, 'scripts', 'migrate.sh'), 'up', mainConn]);
+    const upAgain = runOk('bash', [
+      join(dbDir, 'scripts', 'migrate.sh'),
+      'up',
+      ownerConninfo(mainConn)
+    ]);
     log(`formal 0007 re-apply via migrate.sh: ${upAgain.stdout.trim().split('\n').slice(-1)[0]}`);
     assert.equal((await migrationRows(client)).length, 8);
     assert0007Present(await schema0007Snapshot(client));
     await runAcSuites(dbDir, mainConn, 'second up');
 
     // Full down of all eight migrations (0007..0000), verify clean baseline.
-    const fullDownBeforeReup = runOk('bash', [join(dbDir, 'scripts', 'migrate.sh'), 'down', mainConn]);
+    const fullDownBeforeReup = runOk('bash', [
+      join(dbDir, 'scripts', 'migrate.sh'),
+      'down',
+      ownerConninfo(mainConn)
+    ]);
     log(`full migrate down (0007..0000):\n${fullDownBeforeReup.stdout.trim()}`);
     const cleanBeforeReup = await client.query<{ tables: number; functions: number; migrations: number }>(
       `SELECT
@@ -599,9 +632,13 @@ async function main(): Promise<void> {
     log('full down before re-up clean: 0 base tables (excluding schema_migrations), 0 public functions, 0 schema_migrations rows, 0 vector extensions');
 
     // Full up of all eight migrations (0000..0007) + fixtures again, then verify 0007 behavior impact.
-    const fullUpAgain = runOk('bash', [join(dbDir, 'scripts', 'migrate.sh'), 'up', mainConn]);
-    log(`full migrate up again (0000..0007):\n${fullUpAgain.stdout.trim()}`);
-    const seedAgain = psqlOk(mainConn, ['-f', join(dbDir, 'seeds', 'test_data.sql')]);
+    const fullUpAgain = runOk('bash', [
+      join(dbDir, 'scripts', 'migrate.sh'),
+      'up',
+      ownerConninfo(mainConn)
+    ]);
+    log(`full migrate up again (0000..0007, as ai_studio_owner):\n${fullUpAgain.stdout.trim()}`);
+    const seedAgain = psqlOk(ownerConninfo(mainConn), ['-f', join(dbDir, 'seeds', 'test_data.sql')]);
     assert.equal(seedAgain.status, 0);
     assert.equal((await migrationRows(client)).length, 8);
     assert0006Present(await schemaObjectSnapshot(client));
@@ -1074,7 +1111,11 @@ async function main(): Promise<void> {
     // -----------------------------------------------------------------------
     // Final full migrate down clean (0007..0000)
     // -----------------------------------------------------------------------
-    const fullDown = runOk('bash', [join(dbDir, 'scripts', 'migrate.sh'), 'down', mainConn]);
+    const fullDown = runOk('bash', [
+      join(dbDir, 'scripts', 'migrate.sh'),
+      'down',
+      ownerConninfo(mainConn)
+    ]);
     log(`full migrate down:\n${fullDown.stdout.trim()}`);
     const clean = await client.query<{ tables: number; functions: number; migrations: number }>(
       `SELECT

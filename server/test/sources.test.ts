@@ -63,6 +63,135 @@ describe('source preservation API', () => {
     assert.equal(fetchedSource.json.snapshot_count, 1);
   });
 
+  it('sanitizes source_url and source_reference credentials before persistence and never serializes raw secrets', async () => {
+    const sensitiveUrl = 'https://u:p@h/x?api_key=sk-1&token=t&ok=1#access_token=z';
+    const sensitiveReference = 'https://u:p@h/ref?api_key=sk-1&token=t&ok=1#access_token=z';
+    const created = await request(server.baseUrl, 'POST', '/api/v1/sources', {
+      title: '含假憑證 URL 的來源',
+      category: 'personal_prompt',
+      provider: '柏毅',
+      source_url: sensitiveUrl,
+      source_reference: sensitiveReference,
+      raw_text: '清洗前後原文不變'
+    });
+    assert.equal(created.status, 201, created.text);
+    const { source, snapshot } = created.json;
+    assert.equal(source.source_url, 'https://h/x?ok=1');
+    assert.equal(source.source_reference, 'https://h/ref?ok=1');
+    assert.equal(snapshot.captured_source.source_url, 'https://h/x?ok=1');
+    assert.equal(snapshot.captured_source.source_reference, 'https://h/ref?ok=1');
+
+    const assertNoSecrets = (text: string, label: string): void => {
+      for (const secret of ['sk-1', 'u:p', 'access_token', 'token=t', 'token=', 'api_key']) {
+        assert.equal(text.includes(secret), false, `${label} must not contain ${secret}`);
+      }
+    };
+    assertNoSecrets(created.text, 'POST /sources response');
+    assertNoSecrets(JSON.stringify(source), 'source response');
+    assertNoSecrets(JSON.stringify(snapshot), 'snapshot response');
+
+    const sourceRow = await server.api.db.query(
+      'SELECT source_url, source_reference FROM sources WHERE id = $1::uuid',
+      [source.id]
+    );
+    assert.equal(sourceRow.rows[0].source_url, 'https://h/x?ok=1');
+    assert.equal(sourceRow.rows[0].source_reference, 'https://h/ref?ok=1');
+    const snapshotRow = await server.api.db.query(
+      'SELECT captured_source::text AS captured FROM source_snapshots WHERE id = $1::uuid',
+      [snapshot.id]
+    );
+    assertNoSecrets(snapshotRow.rows[0].captured, 'stored captured_source');
+    const storedCaptured = JSON.parse(snapshotRow.rows[0].captured);
+    assert.equal(storedCaptured.source_url, 'https://h/x?ok=1');
+    assert.equal(storedCaptured.source_reference, 'https://h/ref?ok=1');
+
+    const fetchedSource = await request(server.baseUrl, 'GET', `/api/v1/sources/${source.id}`);
+    assert.equal(fetchedSource.status, 200);
+    assert.equal(fetchedSource.json.source_url, 'https://h/x?ok=1');
+    assert.equal(fetchedSource.json.source_reference, 'https://h/ref?ok=1');
+    assertNoSecrets(fetchedSource.text, 'GET /sources/{id}');
+
+    const fetchedSnapshot = await request(
+      server.baseUrl,
+      'GET',
+      `/api/v1/source_snapshots/${snapshot.id}`
+    );
+    assert.equal(fetchedSnapshot.status, 200);
+    assert.equal(fetchedSnapshot.json.captured_source.source_url, 'https://h/x?ok=1');
+    assert.equal(fetchedSnapshot.json.captured_source.source_reference, 'https://h/ref?ok=1');
+    assertNoSecrets(fetchedSnapshot.text, 'GET /source_snapshots/{id}');
+
+    const snapshotList = await request(
+      server.baseUrl,
+      'GET',
+      `/api/v1/sources/${source.id}/snapshots`
+    );
+    assert.equal(snapshotList.status, 200);
+    assertNoSecrets(snapshotList.text, 'GET /sources/{id}/snapshots');
+    assert.equal(snapshotList.json.items[0].captured_source.source_url, 'https://h/x?ok=1');
+
+    const listed = await request(server.baseUrl, 'GET', '/api/v1/sources?limit=500');
+    assert.equal(listed.status, 200);
+    assertNoSecrets(listed.text, 'GET /sources list');
+    assert.equal(
+      listed.json.items.find((item: any) => item.id === source.id).source_url,
+      'https://h/x?ok=1'
+    );
+
+    // Plain non-URL source_reference stays byte-for-byte unchanged.
+    const plain = await request(server.baseUrl, 'POST', '/api/v1/sources', {
+      title: '一般來源參考字串',
+      category: 'official_skill',
+      provider: '柏毅',
+      source_reference: 'MOSS 官方海報排版說明 §14',
+      raw_text: '原文'
+    });
+    assert.equal(plain.status, 201, plain.text);
+    assert.equal(plain.json.source.source_reference, 'MOSS 官方海報排版說明 §14');
+  });
+
+  it('rejects unparseable source_url or URL-like source_reference with 400 and writes nothing', async () => {
+    const before = await server.api.db.query(
+      `SELECT
+         (SELECT count(*)::int FROM sources) AS sources,
+         (SELECT count(*)::int FROM source_snapshots) AS snapshots`
+    );
+    const badUrl = await request(server.baseUrl, 'POST', '/api/v1/sources', {
+      title: '無法解析 URL',
+      category: 'personal_prompt',
+      provider: '柏毅',
+      source_url: 'not a valid url',
+      raw_text: '原文'
+    });
+    assert.equal(badUrl.status, 400, badUrl.text);
+    assert.equal(badUrl.json.error.code, 'validation_error');
+    assert.equal(badUrl.json.error.details[0].field, 'source_url');
+    assert.equal(badUrl.json.error.details[0].code, 'invalid_url');
+
+    const badReference = await request(server.baseUrl, 'POST', '/api/v1/sources', {
+      title: '無法解析參考 URL',
+      category: 'personal_prompt',
+      provider: '柏毅',
+      source_reference: 'https://u:p@',
+      raw_text: '原文'
+    });
+    assert.equal(badReference.status, 400, badReference.text);
+    assert.equal(badReference.json.error.code, 'validation_error');
+    assert.equal(badReference.json.error.details[0].field, 'source_reference');
+    assert.equal(badReference.json.error.details[0].code, 'invalid_url');
+
+    const after = await server.api.db.query(
+      `SELECT
+         (SELECT count(*)::int FROM sources) AS sources,
+         (SELECT count(*)::int FROM source_snapshots) AS snapshots`
+    );
+    assert.deepEqual(after.rows[0], before.rows[0]);
+    const badRows = await server.api.db.query(
+      "SELECT count(*)::int AS count FROM sources WHERE title IN ('無法解析 URL', '無法解析參考 URL')"
+    );
+    assert.equal(badRows.rows[0].count, 0);
+  });
+
   it('appends new snapshots without changing earlier immutable snapshots', async () => {
     const firstText = '版本一原文\n保留空白   ';
     const created = await request(server.baseUrl, 'POST', '/api/v1/sources', {
@@ -269,14 +398,14 @@ describe('source preservation API', () => {
     }
 
     await assert.rejects(
-      server.api.db.query('UPDATE source_snapshots SET raw_content = $1 WHERE id = $2::uuid', [
+      server.adminDb.query('UPDATE source_snapshots SET raw_content = $1 WHERE id = $2::uuid', [
         '竄改',
         snapshotId
       ]),
       /immutable/
     );
     await assert.rejects(
-      server.api.db.query('DELETE FROM source_snapshots WHERE id = $1::uuid', [snapshotId]),
+      server.adminDb.query('DELETE FROM source_snapshots WHERE id = $1::uuid', [snapshotId]),
       /immutable/
     );
 
@@ -313,7 +442,7 @@ describe('source preservation API', () => {
     );
     assert.equal(sourceRow.rows[0].source_reference, '凍結來源 §1');
 
-    await server.api.db.query(
+    await server.adminDb.query(
       "UPDATE sources SET title = '已改來源標題', provider = '已改提供者' WHERE id = $1::uuid",
       [sourceId]
     );
@@ -333,7 +462,7 @@ describe('source preservation API', () => {
     assert.equal(rejectsInputCapturedSource.json.error.code, 'validation_error');
     assert.equal(rejectsInputCapturedSource.json.error.details[0].code, 'unknown_field');
 
-    const incompleteInsert = await server.api.db.query(
+    const incompleteInsert = await server.adminDb.query(
       `INSERT INTO source_snapshots (source_id, version_no, raw_title, raw_content, captured_by, metadata, captured_source)
        VALUES ($1::uuid, 2, 't', 'incomplete probe', 'test', '{}'::jsonb, '{"title":"only"}'::jsonb)
        RETURNING id`,
@@ -539,7 +668,7 @@ describe('source preservation API', () => {
 
     // Legacy JSON string in sources.redistribution_evidence -> fail closed not_evaluated,
     // original string retained only in legacy display field; old snapshot stays frozen.
-    await server.api.db.query(
+    await server.adminDb.query(
       "UPDATE sources SET redistribution_evidence = '\"legacy raw evidence\"'::jsonb WHERE id = $1::uuid",
       [sourceId]
     );
@@ -575,7 +704,7 @@ describe('source preservation API', () => {
     );
 
     // Sources updated to canonical allowed must not rewrite an already-frozen snapshot.
-    await server.api.db.query(
+    await server.adminDb.query(
       `UPDATE sources SET redistribution_evidence = '{"reference":"later-allowed","allows_redistribution":true}'::jsonb
        WHERE id = $1::uuid`,
       [sourceId]
@@ -601,7 +730,7 @@ describe('source preservation API', () => {
       '{"reference":"x","allows_redistribution":"true"}'
     ];
     for (const json of malformedValues) {
-      await server.api.db.query(
+      await server.adminDb.query(
         `UPDATE sources SET redistribution_evidence = $1::jsonb WHERE id = $2::uuid`,
         [json, sourceId]
       );
@@ -628,7 +757,7 @@ describe('source preservation API', () => {
       redistribution_allowed: true,
       metadata: {}
     };
-    const oldInsert = await server.api.db.query(
+    const oldInsert = await server.adminDb.query(
       `INSERT INTO source_snapshots
          (source_id, version_no, raw_title, raw_content, captured_by, metadata, captured_source)
        VALUES ($1::uuid, 99, 'old', 'old-shape content', 'test', '{}'::jsonb, $2::jsonb)

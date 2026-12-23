@@ -13,31 +13,37 @@ describe('A-group data layer p0/data 14cacc0 AC04-AC06 verification', () => {
     assert.equal(commit, '14cacc020b3547fabfc32e947615eb16a2d4991f');
     assert.equal(expected0006Sha, '45ff32c703735bafacabac047e8edd3a7594d2faddb651b278ccfb2fde7ffc9f');
 
-    const migrations = runPsql(db.conninfo, [
+    const migrations = runPsql(db.adminConninfo, [
       '-Atc',
       'SELECT count(*) FROM schema_migrations'
     ]);
     assert.equal(Number(migrations.stdout.trim()), 8);
-    const row0006 = runPsql(db.conninfo, [
+    const row0006 = runPsql(db.adminConninfo, [
       '-Atc',
       "SELECT checksum FROM schema_migrations WHERE migration = '0006_scenes_instances'"
     ]);
     assert.equal(row0006.stdout.trim(), expected0006Sha);
-    const row0007 = runPsql(db.conninfo, [
+    const row0007 = runPsql(db.adminConninfo, [
       '-Atc',
       "SELECT checksum FROM schema_migrations WHERE migration = '0007_approval_integrity'"
     ]);
     assert.equal(row0007.stdout.trim(), 'a4c351c904c990f68a07780e7810bc845f9bd53fa0c8d8dd23b9a98b7c335fe8');
-    const objects = runPsql(db.conninfo, [
+    const objects = runPsql(db.adminConninfo, [
       '-Atc',
       "SELECT to_regclass('public.scenes')::text || ',' || to_regclass('public.scene_instances')::text || ',' || (to_regclass('public.model_rule_versions') IS NOT NULL)::text"
     ]);
     assert.equal(objects.stdout.trim(), 'scenes,scene_instances,true');
-    const integrityTriggers = runPsql(db.conninfo, [
+    const integrityTriggers = runPsql(db.adminConninfo, [
       '-Atc',
       "SELECT count(*) FROM pg_trigger WHERE tgname IN ('trg_model_rule_versions_forbid_delete','trg_model_rules_forbid_delete','trg_layout_template_versions_forbid_delete','trg_layout_templates_forbid_delete','trg_rule_approval_events_guard_insert')"
     ]);
     assert.equal(Number(integrityTriggers.stdout.trim()), 5);
+    // Migrations were applied by ai_studio_owner (not superuser/app).
+    const owners = runPsql(db.adminConninfo, [
+      '-Atc',
+      "SELECT DISTINCT pg_get_userbyid(relowner) FROM pg_class WHERE relname IN ('sources','source_snapshots','scenes') ORDER BY 1"
+    ]);
+    assert.equal(owners.stdout.trim(), db.ownerRole);
 
     const suites: Array<{ file: string; marker: string }> = [
       { file: 'ac04_vocabulary_rollback_and_rule_isolation.sql', marker: 'AC04 PASS' },
@@ -45,7 +51,7 @@ describe('A-group data layer p0/data 14cacc0 AC04-AC06 verification', () => {
       { file: 'ac06_character_appearance_costume_versions.sql', marker: 'AC06 PASS' }
     ];
     for (const suite of suites) {
-      const result = runPsql(db.conninfo, ['-f', join(dbDir as string, 'tests', suite.file)]);
+      const result = runPsql(db.adminConninfo, ['-f', join(dbDir as string, 'tests', suite.file)]);
       const combined = `${result.stdout}\n${result.stderr}`;
       assert.match(combined, new RegExp(suite.marker), `${suite.file} did not report ${suite.marker}`);
     }

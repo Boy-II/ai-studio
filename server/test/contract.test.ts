@@ -84,7 +84,11 @@ describe('OpenAPI contract', () => {
     const contractRoutes: string[] = [];
     for (const [path, pathItem] of Object.entries<any>(document.paths)) {
       assert.ok(path.startsWith('/api/v1/'), `Path must be under /api/v1: ${path}`);
-      assert.match(path, /^\/api\/v1(?:\/[a-z0-9_{}]+)*$/, `Path must use snake_case segments: ${path}`);
+      assert.match(
+        path,
+        /^\/api\/v1(?:\/[a-z0-9_{}-]+)*$/,
+        `Path must use lowercase snake/kebab segments: ${path}`
+      );
       for (const match of path.matchAll(/\{([^}]+)\}/g)) {
         assert.match(match[1] as string, /^[a-z][a-z0-9_]*$/, `Path parameter must be snake_case: ${path}`);
       }
@@ -152,6 +156,74 @@ describe('OpenAPI contract', () => {
       JSON.stringify(sourceCreate),
       /authorization_inheritance_forbidden/
     );
+  });
+
+  it('documents the canonical G blockers 6-8 external contract (enums, errors, single paths)', () => {
+    const schemas = document.components.schemas;
+    assert.deepEqual(schemas.CandidateKind.enum, ['vocabulary', 'model_rule', 'layout_template']);
+    assert.deepEqual(schemas.ApprovalStatus.enum, ['pending_approval', 'approved', 'rejected']);
+    assert.deepEqual(schemas.VerificationStatus.enum, ['pending', 'verified', 'rejected']);
+    assert.deepEqual(schemas.CandidateStatus.enum, [
+      'returned_pending',
+      'routed_vocabulary',
+      'pending_approval',
+      'approved',
+      'rejected'
+    ]);
+    assert.deepEqual(schemas.VocabularyBatchStatus.enum, ['active', 'rolled_back']);
+    assert.deepEqual(schemas.AnalysisBatchStatus.enum, ['open', 'running', 'completed', 'failed']);
+    assert.deepEqual(schemas.ModelApplicability.enum, [
+      'generic',
+      'anima',
+      'moss',
+      'krea2',
+      'h3_image'
+    ]);
+    assert.deepEqual(schemas.RuleType.enum, ['model_rule', 'layout_template']);
+    for (const code of [
+      'validation_error',
+      'invalid_request',
+      'authorization_inheritance_forbidden',
+      'not_found',
+      'conflict',
+      'forbidden',
+      'snapshot_source_mismatch',
+      'unmappable_legacy'
+    ]) {
+      assert.ok(schemas.ErrorCode.enum.includes(code), `ErrorCode missing ${code}`);
+    }
+    assert.deepEqual(schemas.ErrorResponse.properties.error.properties.code, {
+      $ref: '#/components/schemas/ErrorCode'
+    });
+    assert.ok(document.paths['/api/v1/vocabulary-batches/{batch_id}/rollback'].post);
+    assert.ok(document.paths['/api/v1/rules/{rule_id}/approve'].post);
+    assert.ok(document.paths['/api/v1/rules/{rule_id}/reject'].post);
+    assert.equal(
+      '/api/v1/rules/{rule_id}/return' in document.paths,
+      false,
+      'Legacy F /rules/{rule_id}/return must not be part of the canonical contract'
+    );
+    const sourceRequest = schemas.SourceCreateRequest;
+    assert.equal(sourceRequest.additionalProperties, false);
+    assert.equal('authorization' in sourceRequest.properties, false);
+    assert.ok('authorization_confirmed_by_boyi' in sourceRequest.properties);
+  });
+
+  it('live errors use the unified B error envelope with details array', async () => {
+    const invalid = await request(server.baseUrl, 'POST', '/api/v1/sources', {
+      title: 'Contract error envelope check',
+      category: 'personal_prompt',
+      provider: '柏毅',
+      source_url: 'not a valid url',
+      raw_text: '原文'
+    });
+    assert.equal(invalid.status, 400);
+    assert.equal(invalid.json.error.code, 'validation_error');
+    assert.equal(typeof invalid.json.error.message, 'string');
+    assert.ok(Array.isArray(invalid.json.error.details));
+    assert.equal(typeof invalid.json.error.details[0].field, 'string');
+    assert.equal(typeof invalid.json.error.details[0].code, 'string');
+    assert.equal(typeof invalid.json.error.details[0].message, 'string');
   });
 
   it('live responses follow snake_case and required contract fields', async () => {
