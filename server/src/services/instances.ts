@@ -1,7 +1,13 @@
-import type { DatabaseSync } from 'node:sqlite';
-import { inTransaction } from '../db.ts';
+import type { Pool } from 'pg';
+import {
+  countFromRow,
+  queryOne,
+  queryRows,
+  toIsoTimestamp,
+  withTransaction,
+  type Queryable
+} from '../db.ts';
 import { invalidField, notFoundError, validationDetail, validationError } from '../errors.ts';
-import { newId, nowIso } from '../utils.ts';
 import {
   assertOnlyKeys,
   expectObject,
@@ -11,35 +17,41 @@ import {
   requiredUuid
 } from '../validation.ts';
 import {
-  findAppearanceVariant,
-  findCharacterRow,
-  variantFromRecord,
+  getAppearanceVariant,
   type AppearanceVariantResponse
 } from './characters.ts';
 import {
-  costumeVersionFromRecord,
-  findCostumeVersion,
+  getCostumeVersion,
   type CostumeVersionResponse
 } from './costumes.ts';
 
 interface SceneRow {
   id: string;
   title: string;
-  created_at: string;
-  updated_at: string;
+  instance_count?: number | string;
+  created_at: Date | string;
+  updated_at: Date | string;
 }
 
 interface InstanceRow {
   id: string;
   scene_id: string;
   character_id: string;
+  character_name: string;
   appearance_variant_id: string;
   costume_version_id: string | null;
   action: string;
   position: string;
   panel: string;
-  created_at: string;
-  updated_at: string;
+  created_at: Date | string;
+  updated_at: Date | string;
+}
+
+interface InstanceCharacterRow {
+  id: string;
+  name: string;
+  default_costume_version_id: string | null;
+  default_appearance_variant_id: string | null;
 }
 
 export interface SceneResponse {
@@ -80,70 +92,95 @@ export interface SceneInstanceListResponse {
   offset: number;
 }
 
-function getSceneRow(db: DatabaseSync, sceneId: string): SceneRow {
-  const row = db.prepare('SELECT * FROM scenes WHERE id = ?').get(sceneId) as unknown as
-    | SceneRow
-    | undefined;
+function sceneFromRow(row: SceneRow): SceneResponse {
+  return {
+    id: row.id,
+    title: row.title,
+    instance_count: Number(row.instance_count ?? 0),
+    created_at: toIsoTimestamp(row.created_at),
+    updated_at: toIsoTimestamp(row.updated_at)
+  };
+}
+
+async function getSceneRow(db: Queryable, sceneId: string): Promise<SceneRow> {
+  const row = await queryOne<SceneRow>(
+    db,
+    `SELECT s.*, (SELECT COUNT(*)::int FROM scene_instances si WHERE si.scene_id = s.id) AS instance_count
+     FROM scenes s WHERE s.id = $1::uuid`,
+    [sceneId]
+  );
   if (!row) throw notFoundError('scene', sceneId);
   return row;
 }
 
-function getInstanceRow(db: DatabaseSync, instanceId: string): InstanceRow {
-  const row = db.prepare('SELECT * FROM scene_instances WHERE id = ?').get(instanceId) as unknown as
-    | InstanceRow
-    | undefined;
+async function getInstanceRow(db: Queryable, instanceId: string): Promise<InstanceRow> {
+  const row = await queryOne<InstanceRow>(
+    db,
+    `SELECT si.*, c.name AS character_name
+     FROM scene_instances si
+     JOIN characters c ON c.id = si.character_id
+     WHERE si.id = $1::uuid`,
+    [instanceId]
+  );
   if (!row) throw notFoundError('scene_instance', instanceId);
   return row;
 }
 
-function sceneFromRow(db: DatabaseSync, row: SceneRow): SceneResponse {
-  const countRow = db
-    .prepare('SELECT COUNT(*) AS count FROM scene_instances WHERE scene_id = ?')
-    .get(row.id) as unknown as { count: number };
-  return {
-    id: row.id,
-    title: row.title,
-    instance_count: countRow.count,
-    created_at: row.created_at,
-    updated_at: row.updated_at
-  };
-}
-
-function instanceFromRow(db: DatabaseSync, row: InstanceRow): SceneInstanceResponse {
-  const character = findCharacterRow(db, row.character_id);
-  if (!character) throw new Error('Scene instance references a missing character');
-  const variant = findAppearanceVariant(db, row.appearance_variant_id);
-  if (!variant) throw new Error('Scene instance references a missing appearance variant');
-  let costumeVersion: CostumeVersionResponse | null = null;
-  if (row.costume_version_id !== null) {
-    const record = findCostumeVersion(db, row.costume_version_id);
-    if (!record) throw new Error('Scene instance references a missing costume version');
-    costumeVersion = costumeVersionFromRecord(record);
-  }
+async function instanceResponse(pool: Pool, row: InstanceRow): Promise<SceneInstanceResponse> {
+  const variant = await getAppearanceVariant(pool, row.appearance_variant_id);
+  const costume =
+    row.costume_version_id === null ? null : await getCostumeVersion(pool, row.costume_version_id);
   return {
     id: row.id,
     scene_id: row.scene_id,
     character_id: row.character_id,
-    character_name: character.name,
+    character_name: row.character_name,
     appearance_variant_id: row.appearance_variant_id,
-    appearance_variant: variantFromRecord(variant),
+    appearance_variant: variant,
     costume_version_id: row.costume_version_id,
-    costume_version: costumeVersion,
+    costume_version: costume,
     action: row.action,
     position: row.position,
     panel: row.panel,
-    created_at: row.created_at,
-    updated_at: row.updated_at
+    created_at: toIsoTimestamp(row.created_at),
+    updated_at: toIsoTimestamp(row.updated_at)
   };
 }
 
-function validateVariantForCharacter(
-  db: DatabaseSync,
+async function getInstanceCharacter(
+  db: Queryable,
+  characterId: string,
+  field: string
+): Promise<InstanceCharacterRow> {
+  const row = await queryOne<InstanceCharacterRow>(
+    db,
+    `SELECT c.id, c.name, c.default_costume_version_id,
+            (SELECT av.id
+             FROM appearance_variants av
+             WHERE av.character_id = c.id AND av.is_default = true
+             ORDER BY av.version_no
+             LIMIT 1) AS default_appearance_variant_id
+     FROM characters c
+     WHERE c.id = $1::uuid`,
+    [characterId]
+  );
+  if (!row) {
+    invalidField(field, 'Character does not exist', 'invalid_reference');
+  }
+  return row;
+}
+
+async function validateVariantForCharacter(
+  db: Queryable,
   variantId: string,
   characterId: string,
   field: string
-): void {
-  const variant = findAppearanceVariant(db, variantId);
+): Promise<void> {
+  const variant = await queryOne<{ id: string; character_id: string }>(
+    db,
+    'SELECT id, character_id FROM appearance_variants WHERE id = $1::uuid',
+    [variantId]
+  );
   if (!variant) {
     invalidField(field, 'Appearance variant does not exist', 'invalid_reference');
   }
@@ -152,66 +189,74 @@ function validateVariantForCharacter(
   }
 }
 
-function validateCostumeVersionForCharacter(
-  db: DatabaseSync,
+async function validateCostumeVersionForCharacter(
+  db: Queryable,
   versionId: string,
   characterId: string,
   field: string
-): void {
-  const version = findCostumeVersion(db, versionId);
+): Promise<void> {
+  const version = await queryOne<{ id: string; costume_id: string }>(
+    db,
+    'SELECT id, costume_id FROM costume_versions WHERE id = $1::uuid',
+    [versionId]
+  );
   if (!version) {
     invalidField(field, 'Costume version does not exist', 'invalid_reference');
   }
-  if (version.costume_character_id !== null && version.costume_character_id !== characterId) {
+  const links = await queryRows<{ character_id: string }>(
+    db,
+    'SELECT character_id FROM character_costumes WHERE costume_id = $1::uuid',
+    [version.costume_id]
+  );
+  if (links.length > 0 && !links.some((link) => link.character_id === characterId)) {
     invalidField(field, 'Costume version belongs to a different character', 'invalid_reference');
   }
 }
 
-function touchScene(db: DatabaseSync, sceneId: string, timestamp: string): void {
-  db.prepare('UPDATE scenes SET updated_at = ? WHERE id = ?').run(timestamp, sceneId);
+async function touchScene(pool: Pool, sceneId: string): Promise<void> {
+  await pool.query('UPDATE scenes SET updated_at = now() WHERE id = $1::uuid', [sceneId]);
 }
 
-export function createScene(db: DatabaseSync, rawBody: unknown): SceneResponse {
+export async function createScene(pool: Pool, rawBody: unknown): Promise<SceneResponse> {
   const body = expectObject(rawBody);
   assertOnlyKeys(body, ['title']);
   const title = optionalString(body, 'title', { allowEmpty: true, maxLength: 500 }) ?? '';
-  const sceneId = newId();
-  const createdAt = nowIso();
-  db.prepare('INSERT INTO scenes (id, title, created_at, updated_at) VALUES (?, ?, ?, ?)').run(
-    sceneId,
-    title,
-    createdAt,
-    createdAt
+  const created = await queryOne<SceneRow>(
+    pool,
+    "INSERT INTO scenes (title) VALUES ($1) RETURNING id, title, 0 AS instance_count, created_at, updated_at",
+    [title]
   );
-  return sceneFromRow(db, getSceneRow(db, sceneId));
+  if (!created) throw new Error('Failed to insert scene');
+  return sceneFromRow(created);
 }
 
-export function getScene(db: DatabaseSync, sceneId: string): SceneResponse {
-  return sceneFromRow(db, getSceneRow(db, sceneId));
+export async function getScene(pool: Pool, sceneId: string): Promise<SceneResponse> {
+  return sceneFromRow(await getSceneRow(pool, sceneId));
 }
 
-export function listScenes(db: DatabaseSync, params: URLSearchParams): SceneListResponse {
+export async function listScenes(pool: Pool, params: URLSearchParams): Promise<SceneListResponse> {
   const { limit, offset } = parseListQuery(params);
-  const totalRow = db.prepare('SELECT COUNT(*) AS count FROM scenes').get() as unknown as {
-    count: number;
-  };
-  const rows = db
-    .prepare('SELECT * FROM scenes ORDER BY created_at, rowid LIMIT ? OFFSET ?')
-    .all(limit, offset) as unknown as SceneRow[];
+  const totalRow = await queryOne<{ count: number }>(pool, 'SELECT COUNT(*)::int AS count FROM scenes');
+  const rows = await queryRows<SceneRow>(
+    pool,
+    `SELECT s.*, (SELECT COUNT(*)::int FROM scene_instances si WHERE si.scene_id = s.id) AS instance_count
+     FROM scenes s ORDER BY s.created_at, s.id LIMIT $1 OFFSET $2`,
+    [limit, offset]
+  );
   return {
-    items: rows.map((row) => sceneFromRow(db, row)),
-    total: totalRow.count,
+    items: rows.map(sceneFromRow),
+    total: countFromRow(totalRow),
     limit,
     offset
   };
 }
 
-export function createSceneInstance(
-  db: DatabaseSync,
+export async function createSceneInstance(
+  pool: Pool,
   sceneId: string,
   rawBody: unknown
-): SceneInstanceResponse {
-  getSceneRow(db, sceneId);
+): Promise<SceneInstanceResponse> {
+  await getSceneRow(pool, sceneId);
   const body = expectObject(rawBody);
   assertOnlyKeys(body, [
     'character_id',
@@ -223,20 +268,17 @@ export function createSceneInstance(
   ]);
 
   const characterId = requiredUuid(body, 'character_id');
-  const character = findCharacterRow(db, characterId);
-  if (!character) {
-    invalidField('character_id', 'Character does not exist', 'invalid_reference');
-  }
+  const character = await getInstanceCharacter(pool, characterId, 'character_id');
 
   const requestedVariantId = optionalNullableUuid(body, 'appearance_variant_id');
-  let appearanceVariantId: string | null =
+  const appearanceVariantId =
     requestedVariantId === undefined || requestedVariantId === null
       ? character.default_appearance_variant_id
       : requestedVariantId;
   if (appearanceVariantId === null) {
     invalidField('appearance_variant_id', 'Character has no default appearance variant', 'invalid_reference');
   }
-  validateVariantForCharacter(db, appearanceVariantId, characterId, 'appearance_variant_id');
+  await validateVariantForCharacter(pool, appearanceVariantId, characterId, 'appearance_variant_id');
 
   let costumeVersionId: string | null;
   if (Object.prototype.hasOwnProperty.call(body, 'costume_version_id')) {
@@ -246,50 +288,57 @@ export function createSceneInstance(
     costumeVersionId = character.default_costume_version_id;
   }
   if (costumeVersionId !== null) {
-    validateCostumeVersionForCharacter(db, costumeVersionId, characterId, 'costume_version_id');
+    await validateCostumeVersionForCharacter(pool, costumeVersionId, characterId, 'costume_version_id');
   }
 
   const action = optionalString(body, 'action', { allowEmpty: true, maxLength: 4000 }) ?? '';
   const position = optionalString(body, 'position', { allowEmpty: true, maxLength: 4000 }) ?? '';
   const panel = optionalString(body, 'panel', { allowEmpty: true, maxLength: 4000 }) ?? '';
 
-  return inTransaction(db, () => {
-    const instanceId = newId();
-    const createdAt = nowIso();
-    db.prepare(
-      `INSERT INTO scene_instances (
-        id, scene_id, character_id, appearance_variant_id, costume_version_id,
-        action, position, panel, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(
-      instanceId,
-      sceneId,
-      characterId,
-      appearanceVariantId,
-      costumeVersionId,
-      action,
-      position,
-      panel,
-      createdAt,
-      createdAt
-    );
-    touchScene(db, sceneId, createdAt);
-    return instanceFromRow(db, getInstanceRow(db, instanceId));
-  });
+  let instanceId: string;
+  try {
+    instanceId = await withTransaction(pool, async (client) => {
+      const inserted = await queryOne<{ id: string }>(
+        client,
+        `INSERT INTO scene_instances (
+           scene_id, character_id, appearance_variant_id, costume_version_id,
+           action, position, panel
+         ) VALUES ($1::uuid, $2::uuid, $3::uuid, $4::uuid, $5, $6, $7)
+         RETURNING id`,
+        [sceneId, characterId, appearanceVariantId, costumeVersionId, action, position, panel]
+      );
+      if (!inserted) throw new Error('Failed to insert scene instance');
+      await client.query('UPDATE scenes SET updated_at = now() WHERE id = $1::uuid', [sceneId]);
+      return inserted.id;
+    });
+  } catch (error: any) {
+    if (error?.code === '23514' || error?.code === '23503') {
+      invalidField(
+        'costume_version_id',
+        'Costume version reference was rejected by the database association guard',
+        'invalid_reference'
+      );
+    }
+    throw error;
+  }
+  return instanceResponse(pool, await getInstanceRow(pool, instanceId));
 }
 
-export function getSceneInstance(db: DatabaseSync, instanceId: string): SceneInstanceResponse {
-  return instanceFromRow(db, getInstanceRow(db, instanceId));
+export async function getSceneInstance(pool: Pool, instanceId: string): Promise<SceneInstanceResponse> {
+  return instanceResponse(pool, await getInstanceRow(pool, instanceId));
 }
 
-export function updateSceneInstance(
-  db: DatabaseSync,
+export async function updateSceneInstance(
+  pool: Pool,
   instanceId: string,
   rawBody: unknown
-): SceneInstanceResponse {
-  const existing = getInstanceRow(db, instanceId);
+): Promise<SceneInstanceResponse> {
+  const existing = await getInstanceRow(pool, instanceId);
   const body = expectObject(rawBody);
   const immutableFields: Record<string, string> = {
+    id: 'Instance id is immutable; select another instance instead',
+    scene_id: 'Instance scene_id is immutable; instances cannot move between scenes',
+    created_at: 'Instance created_at is immutable',
     character_id:
       'Instance cannot change character or fixed appearance; only appearance_variant_id, costume_version_id, action, position and panel are mutable',
     fixed_appearance:
@@ -321,10 +370,9 @@ export function updateSceneInstance(
     ]);
   }
 
+  const character = await getInstanceCharacter(pool, existing.character_id, 'character_id');
   const updates: string[] = [];
-  const values: Array<string | null> = [];
-  const character = findCharacterRow(db, existing.character_id);
-  if (!character) throw new Error('Scene instance references a missing character');
+  const values: unknown[] = [];
 
   if (Object.prototype.hasOwnProperty.call(body, 'appearance_variant_id')) {
     const requested = optionalNullableUuid(body, 'appearance_variant_id');
@@ -335,75 +383,100 @@ export function updateSceneInstance(
     if (nextVariantId === null) {
       invalidField('appearance_variant_id', 'Character has no default appearance variant', 'invalid_reference');
     }
-    validateVariantForCharacter(db, nextVariantId, existing.character_id, 'appearance_variant_id');
-    updates.push('appearance_variant_id = ?');
+    await validateVariantForCharacter(pool, nextVariantId, existing.character_id, 'appearance_variant_id');
     values.push(nextVariantId);
+    updates.push(`appearance_variant_id = $${values.length}::uuid`);
   }
 
   if (Object.prototype.hasOwnProperty.call(body, 'costume_version_id')) {
     const requested = optionalNullableUuid(body, 'costume_version_id');
     const nextCostumeVersionId = requested === undefined ? null : requested;
     if (nextCostumeVersionId !== null) {
-      validateCostumeVersionForCharacter(
-        db,
+      await validateCostumeVersionForCharacter(
+        pool,
         nextCostumeVersionId,
         existing.character_id,
         'costume_version_id'
       );
     }
-    updates.push('costume_version_id = ?');
     values.push(nextCostumeVersionId);
+    updates.push(`costume_version_id = $${values.length}::uuid`);
   }
 
   for (const field of ['action', 'position', 'panel'] as const) {
     if (Object.prototype.hasOwnProperty.call(body, field)) {
       const value = optionalString(body, field, { allowEmpty: true, maxLength: 4000 });
       if (value === undefined) continue;
-      updates.push(`${field} = ?`);
       values.push(value);
+      updates.push(`${field} = $${values.length}`);
     }
   }
 
-  const updatedAt = nowIso();
-  updates.push('updated_at = ?');
-  values.push(updatedAt);
+  if (updates.length === 0) {
+    throw validationError([
+      validationDetail('body', 'required', 'At least one mutable field is required')
+    ]);
+  }
 
-  return inTransaction(db, () => {
-    db.prepare(`UPDATE scene_instances SET ${updates.join(', ')} WHERE id = ?`).run(
-      ...values,
-      existing.id
-    );
-    touchScene(db, existing.scene_id, updatedAt);
-    return instanceFromRow(db, getInstanceRow(db, existing.id));
+  try {
+    await withTransaction(pool, async (client) => {
+      values.push(instanceId);
+      await client.query(
+        `UPDATE scene_instances SET ${updates.join(', ')} WHERE id = $${values.length}::uuid`,
+        values
+      );
+      await client.query('UPDATE scenes SET updated_at = now() WHERE id = $1::uuid', [existing.scene_id]);
+    });
+  } catch (error: any) {
+    if (error?.code === '23514' || error?.code === '23503') {
+      invalidField(
+        'costume_version_id',
+        'Costume version reference was rejected by the database association guard',
+        'invalid_reference'
+      );
+    }
+    throw error;
+  }
+  return instanceResponse(pool, await getInstanceRow(pool, instanceId));
+}
+
+export async function deleteSceneInstance(pool: Pool, instanceId: string): Promise<void> {
+  const existing = await getInstanceRow(pool, instanceId);
+  await withTransaction(pool, async (client) => {
+    await client.query('DELETE FROM scene_instances WHERE id = $1::uuid', [existing.id]);
+    await client.query('UPDATE scenes SET updated_at = now() WHERE id = $1::uuid', [existing.scene_id]);
   });
 }
 
-export function deleteSceneInstance(db: DatabaseSync, instanceId: string): void {
-  const existing = getInstanceRow(db, instanceId);
-  inTransaction(db, () => {
-    db.prepare('DELETE FROM scene_instances WHERE id = ?').run(existing.id);
-    touchScene(db, existing.scene_id, nowIso());
-  });
-}
-
-export function listSceneInstances(
-  db: DatabaseSync,
+export async function listSceneInstances(
+  pool: Pool,
   sceneId: string,
   params: URLSearchParams
-): SceneInstanceListResponse {
-  getSceneRow(db, sceneId);
+): Promise<SceneInstanceListResponse> {
+  await getSceneRow(pool, sceneId);
   const { limit, offset } = parseListQuery(params);
-  const totalRow = db
-    .prepare('SELECT COUNT(*) AS count FROM scene_instances WHERE scene_id = ?')
-    .get(sceneId) as unknown as { count: number };
-  const rows = db
-    .prepare(
-      'SELECT * FROM scene_instances WHERE scene_id = ? ORDER BY created_at, rowid LIMIT ? OFFSET ?'
-    )
-    .all(sceneId, limit, offset) as unknown as InstanceRow[];
+  const totalRow = await queryOne<{ count: number }>(
+    pool,
+    'SELECT COUNT(*)::int AS count FROM scene_instances WHERE scene_id = $1::uuid',
+    [sceneId]
+  );
+  const rows = await queryRows<InstanceRow>(
+    pool,
+    `SELECT si.*, c.name AS character_name
+     FROM scene_instances si
+     JOIN characters c ON c.id = si.character_id
+     WHERE si.scene_id = $1::uuid
+     ORDER BY si.created_at, si.id
+     LIMIT $2 OFFSET $3`,
+    [sceneId, limit, offset]
+  );
+  const items: SceneInstanceResponse[] = [];
+  for (const row of rows) {
+    items.push(await instanceResponse(pool, row));
+  }
   return {
-    items: rows.map((row) => instanceFromRow(db, row)),
-    total: totalRow.count,
+    items,
+    total: countFromRow(totalRow),
     limit,
     offset
   };

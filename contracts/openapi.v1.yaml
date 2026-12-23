@@ -4,6 +4,17 @@ info:
   version: 0.1.0
   description: |
     AI Studio P0 first-batch core backend contract (local single-user workstation).
+    Persistence is PostgreSQL only, using the formal A-group p0/data commit 79d4629 seven migrations (0000-0006,
+    including formally included 0006_scenes_instances; no SQLite). Scene/instance endpoints are implemented
+    against the p0-data 0006 scenes/scene_instances schema; all verification uses isolated disposable clusters only.
+    New source snapshots must persist a complete non-NULL frozen captured_source object (including computed
+    fields at capture time, never reconstructed from mutable sources); API rejects incomplete/unknown captured_source
+    input fields and legacy NULL rows return 409 unmappable_value. byte_length remains octet_length(raw_content)
+    UTF-8 bytes with no new column. Costume association uses character_costumes: 0 links = global, removing the last
+    link makes it global, and adding the first link to a global costume referenced by other characters is rejected.
+    B creates a character with default_costume_version_id NULL, links the costume via character_costumes, then
+    PATCHes the default; a direct characters INSERT with non-NULL default only accepts a global costume.
+    Scene instance updates reject id, scene_id, character_id and created_at (updated_at is service/trigger-managed).
 
     Shared conventions:
     - All resource identifiers are server-generated UUID strings.
@@ -879,6 +890,7 @@ components:
         default_costume_version_id:
           type: [string, 'null']
           format: uuid
+          description: Set only to a costume version associated with this character via character_costumes (or a global costume with 0 links). B flows create the character first (default NULL), link the costume, then PATCH here; direct characters INSERT with non-NULL default only accepts a global costume.
     Character:
       type: object
       additionalProperties: false
@@ -1112,8 +1124,10 @@ components:
         byte_length:
           type: integer
           minimum: 0
+          description: UTF-8 byte length computed as PostgreSQL octet_length(raw_content); no separate column.
         captured_source:
           $ref: '#/components/schemas/CapturedSource'
+          description: Frozen source values. After approved 0006 new snapshots must persist a complete non-NULL object at capture time; legacy NULL returns 409 unmappable_value and is never reconstructed from mutable sources.
         created_at:
           type: string
           format: date-time
@@ -1205,7 +1219,7 @@ components:
         character_id:
           type: [string, 'null']
           format: uuid
-          description: Optional association. Associated costumes are only selectable by that character.
+          description: Optional association stored in character_costumes. Associated costumes are only selectable by that character; 0 links means global, removing the last link makes the costume global, and adding the first link to a global costume referenced by other characters is rejected by the guard.
         label:
           type: [string, 'null']
         description:
@@ -1334,7 +1348,7 @@ components:
     SceneInstanceUpdateRequest:
       type: object
       additionalProperties: false
-      description: At least one property is required. Fixed appearance and character fields are rejected with 400 immutable_field.
+      description: At least one property is required. Only appearance_variant_id, costume_version_id, action, position and panel are mutable; id, scene_id, character_id, created_at and fixed appearance/character fields are rejected with 400 immutable_field (updated_at is managed by service/trigger).
       minProperties: 1
       properties:
         appearance_variant_id:

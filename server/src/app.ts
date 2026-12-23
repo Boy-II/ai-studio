@@ -1,6 +1,6 @@
 import { createServer, type Server } from 'node:http';
-import type { DatabaseSync } from 'node:sqlite';
-import { openDatabase } from './db.ts';
+import type { Pool, PoolConfig } from 'pg';
+import { createDatabasePool } from './db.ts';
 import { Router, sendJson, sendNoContent, type RegisteredRoute } from './http.ts';
 import { validateUuidPathParam } from './validation.ts';
 import {
@@ -41,137 +41,152 @@ import {
 
 export interface ApiApp {
   router: Router;
-  db: DatabaseSync;
+  /** PostgreSQL pool. Named `db` to keep the app handle explicit in tests and shutdown. */
+  db: Pool;
+  pool: Pool;
   routes: RegisteredRoute[];
-  close(): void;
+  close(): Promise<void>;
 }
 
 export interface CreateApiOptions {
-  dbPath?: string;
-  database?: DatabaseSync;
+  databaseUrl?: string;
+  databaseConfig?: PoolConfig;
+  pool?: Pool;
   maxBodyBytes?: number;
 }
 
 export function createApi(options: CreateApiOptions = {}): ApiApp {
-  const db = options.database ?? openDatabase(options.dbPath ?? ':memory:');
+  let pool: Pool;
+  if (options.pool) {
+    pool = options.pool;
+  } else if (options.databaseUrl) {
+    pool = createDatabasePool({ connectionString: options.databaseUrl });
+  } else if (options.databaseConfig) {
+    pool = createDatabasePool(options.databaseConfig);
+  } else {
+    throw new Error(
+      'PostgreSQL connection is required: pass databaseUrl, databaseConfig or pool (SQLite has been removed).'
+    );
+  }
   const router = new Router(options.maxBodyBytes);
 
-  router.add('GET', '/api/v1/health', ({ res }) => {
+  router.add('GET', '/api/v1/health', async ({ res }) => {
+    await pool.query('SELECT 1');
     sendJson(res, 200, { status: 'ok' });
   });
 
-  router.add('POST', '/api/v1/sources', ({ res, body }) => {
-    const created = createSource(db, body);
-    sendJson(res, 201, created);
+  router.add('POST', '/api/v1/sources', async ({ res, body }) => {
+    sendJson(res, 201, await createSource(pool, body));
   });
-  router.add('GET', '/api/v1/sources', ({ res, query }) => {
-    sendJson(res, 200, listSources(db, query));
+  router.add('GET', '/api/v1/sources', async ({ res, query }) => {
+    sendJson(res, 200, await listSources(pool, query));
   });
-  router.add('GET', '/api/v1/sources/{source_id}', ({ res, params }) => {
+  router.add('GET', '/api/v1/sources/{source_id}', async ({ res, params }) => {
     const sourceId = validateUuidPathParam(params.source_id as string, 'source_id');
-    sendJson(res, 200, getSource(db, sourceId));
+    sendJson(res, 200, await getSource(pool, sourceId));
   });
-  router.add('POST', '/api/v1/sources/{source_id}/snapshots', ({ res, params, body }) => {
+  router.add('POST', '/api/v1/sources/{source_id}/snapshots', async ({ res, params, body }) => {
     const sourceId = validateUuidPathParam(params.source_id as string, 'source_id');
-    sendJson(res, 201, appendSnapshot(db, sourceId, body));
+    sendJson(res, 201, await appendSnapshot(pool, sourceId, body));
   });
-  router.add('GET', '/api/v1/sources/{source_id}/snapshots', ({ res, params, query }) => {
+  router.add('GET', '/api/v1/sources/{source_id}/snapshots', async ({ res, params, query }) => {
     const sourceId = validateUuidPathParam(params.source_id as string, 'source_id');
-    sendJson(res, 200, listSourceSnapshots(db, sourceId, query));
+    sendJson(res, 200, await listSourceSnapshots(pool, sourceId, query));
   });
-  router.add('GET', '/api/v1/source_snapshots/{snapshot_id}', ({ res, params }) => {
+  router.add('GET', '/api/v1/source_snapshots/{snapshot_id}', async ({ res, params }) => {
     const snapshotId = validateUuidPathParam(params.snapshot_id as string, 'snapshot_id');
-    sendJson(res, 200, getSourceSnapshot(db, snapshotId));
+    sendJson(res, 200, await getSourceSnapshot(pool, snapshotId));
   });
 
-  router.add('POST', '/api/v1/characters', ({ res, body }) => {
-    sendJson(res, 201, createCharacter(db, body));
+  router.add('POST', '/api/v1/characters', async ({ res, body }) => {
+    sendJson(res, 201, await createCharacter(pool, body));
   });
-  router.add('GET', '/api/v1/characters', ({ res, query }) => {
-    sendJson(res, 200, listCharacters(db, query));
+  router.add('GET', '/api/v1/characters', async ({ res, query }) => {
+    sendJson(res, 200, await listCharacters(pool, query));
   });
-  router.add('GET', '/api/v1/characters/{character_id}', ({ res, params }) => {
+  router.add('GET', '/api/v1/characters/{character_id}', async ({ res, params }) => {
     const characterId = validateUuidPathParam(params.character_id as string, 'character_id');
-    sendJson(res, 200, getCharacter(db, characterId));
+    sendJson(res, 200, await getCharacter(pool, characterId));
   });
-  router.add('PATCH', '/api/v1/characters/{character_id}', ({ res, params, body }) => {
+  router.add('PATCH', '/api/v1/characters/{character_id}', async ({ res, params, body }) => {
     const characterId = validateUuidPathParam(params.character_id as string, 'character_id');
-    sendJson(res, 200, updateCharacter(db, characterId, body));
+    sendJson(res, 200, await updateCharacter(pool, characterId, body));
   });
-  router.add('POST', '/api/v1/characters/{character_id}/appearance_variants', ({ res, params, body }) => {
+  router.add('POST', '/api/v1/characters/{character_id}/appearance_variants', async ({ res, params, body }) => {
     const characterId = validateUuidPathParam(params.character_id as string, 'character_id');
-    sendJson(res, 201, createAppearanceVariant(db, characterId, body));
+    sendJson(res, 201, await createAppearanceVariant(pool, characterId, body));
   });
-  router.add('GET', '/api/v1/characters/{character_id}/appearance_variants', ({ res, params, query }) => {
+  router.add('GET', '/api/v1/characters/{character_id}/appearance_variants', async ({ res, params, query }) => {
     const characterId = validateUuidPathParam(params.character_id as string, 'character_id');
-    sendJson(res, 200, listAppearanceVariants(db, characterId, query));
+    sendJson(res, 200, await listAppearanceVariants(pool, characterId, query));
   });
-  router.add('GET', '/api/v1/appearance_variants/{variant_id}', ({ res, params }) => {
+  router.add('GET', '/api/v1/appearance_variants/{variant_id}', async ({ res, params }) => {
     const variantId = validateUuidPathParam(params.variant_id as string, 'variant_id');
-    sendJson(res, 200, getAppearanceVariant(db, variantId));
+    sendJson(res, 200, await getAppearanceVariant(pool, variantId));
   });
 
-  router.add('POST', '/api/v1/costumes', ({ res, body }) => {
-    sendJson(res, 201, createCostume(db, body));
+  router.add('POST', '/api/v1/costumes', async ({ res, body }) => {
+    sendJson(res, 201, await createCostume(pool, body));
   });
-  router.add('GET', '/api/v1/costumes', ({ res, query }) => {
-    sendJson(res, 200, listCostumes(db, query));
+  router.add('GET', '/api/v1/costumes', async ({ res, query }) => {
+    sendJson(res, 200, await listCostumes(pool, query));
   });
-  router.add('GET', '/api/v1/costumes/{costume_id}', ({ res, params }) => {
+  router.add('GET', '/api/v1/costumes/{costume_id}', async ({ res, params }) => {
     const costumeId = validateUuidPathParam(params.costume_id as string, 'costume_id');
-    sendJson(res, 200, getCostume(db, costumeId));
+    sendJson(res, 200, await getCostume(pool, costumeId));
   });
-  router.add('POST', '/api/v1/costumes/{costume_id}/versions', ({ res, params, body }) => {
+  router.add('POST', '/api/v1/costumes/{costume_id}/versions', async ({ res, params, body }) => {
     const costumeId = validateUuidPathParam(params.costume_id as string, 'costume_id');
-    sendJson(res, 201, createCostumeVersion(db, costumeId, body));
+    sendJson(res, 201, await createCostumeVersion(pool, costumeId, body));
   });
-  router.add('GET', '/api/v1/costumes/{costume_id}/versions', ({ res, params, query }) => {
+  router.add('GET', '/api/v1/costumes/{costume_id}/versions', async ({ res, params, query }) => {
     const costumeId = validateUuidPathParam(params.costume_id as string, 'costume_id');
-    sendJson(res, 200, listCostumeVersions(db, costumeId, query));
+    sendJson(res, 200, await listCostumeVersions(pool, costumeId, query));
   });
-  router.add('GET', '/api/v1/costume_versions/{version_id}', ({ res, params }) => {
+  router.add('GET', '/api/v1/costume_versions/{version_id}', async ({ res, params }) => {
     const versionId = validateUuidPathParam(params.version_id as string, 'version_id');
-    sendJson(res, 200, getCostumeVersion(db, versionId));
+    sendJson(res, 200, await getCostumeVersion(pool, versionId));
   });
 
-  router.add('POST', '/api/v1/scenes', ({ res, body }) => {
-    sendJson(res, 201, createScene(db, body));
+  router.add('POST', '/api/v1/scenes', async ({ res, body }) => {
+    sendJson(res, 201, await createScene(pool, body));
   });
-  router.add('GET', '/api/v1/scenes', ({ res, query }) => {
-    sendJson(res, 200, listScenes(db, query));
+  router.add('GET', '/api/v1/scenes', async ({ res, query }) => {
+    sendJson(res, 200, await listScenes(pool, query));
   });
-  router.add('GET', '/api/v1/scenes/{scene_id}', ({ res, params }) => {
+  router.add('GET', '/api/v1/scenes/{scene_id}', async ({ res, params }) => {
     const sceneId = validateUuidPathParam(params.scene_id as string, 'scene_id');
-    sendJson(res, 200, getScene(db, sceneId));
+    sendJson(res, 200, await getScene(pool, sceneId));
   });
-  router.add('POST', '/api/v1/scenes/{scene_id}/instances', ({ res, params, body }) => {
+  router.add('POST', '/api/v1/scenes/{scene_id}/instances', async ({ res, params, body }) => {
     const sceneId = validateUuidPathParam(params.scene_id as string, 'scene_id');
-    sendJson(res, 201, createSceneInstance(db, sceneId, body));
+    sendJson(res, 201, await createSceneInstance(pool, sceneId, body));
   });
-  router.add('GET', '/api/v1/scenes/{scene_id}/instances', ({ res, params, query }) => {
+  router.add('GET', '/api/v1/scenes/{scene_id}/instances', async ({ res, params, query }) => {
     const sceneId = validateUuidPathParam(params.scene_id as string, 'scene_id');
-    sendJson(res, 200, listSceneInstances(db, sceneId, query));
+    sendJson(res, 200, await listSceneInstances(pool, sceneId, query));
   });
-  router.add('GET', '/api/v1/instances/{instance_id}', ({ res, params }) => {
+  router.add('GET', '/api/v1/instances/{instance_id}', async ({ res, params }) => {
     const instanceId = validateUuidPathParam(params.instance_id as string, 'instance_id');
-    sendJson(res, 200, getSceneInstance(db, instanceId));
+    sendJson(res, 200, await getSceneInstance(pool, instanceId));
   });
-  router.add('PATCH', '/api/v1/instances/{instance_id}', ({ res, params, body }) => {
+  router.add('PATCH', '/api/v1/instances/{instance_id}', async ({ res, params, body }) => {
     const instanceId = validateUuidPathParam(params.instance_id as string, 'instance_id');
-    sendJson(res, 200, updateSceneInstance(db, instanceId, body));
+    sendJson(res, 200, await updateSceneInstance(pool, instanceId, body));
   });
-  router.add('DELETE', '/api/v1/instances/{instance_id}', ({ res, params }) => {
+  router.add('DELETE', '/api/v1/instances/{instance_id}', async ({ res, params }) => {
     const instanceId = validateUuidPathParam(params.instance_id as string, 'instance_id');
-    deleteSceneInstance(db, instanceId);
+    await deleteSceneInstance(pool, instanceId);
     sendNoContent(res);
   });
 
   return {
     router,
-    db,
+    db: pool,
+    pool,
     routes: router.registeredRoutes(),
-    close() {
-      db.close();
+    async close() {
+      await pool.end();
     }
   };
 }

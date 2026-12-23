@@ -1,8 +1,20 @@
-import { createHash } from 'node:crypto';
-import type { DatabaseSync } from 'node:sqlite';
-import { inTransaction } from '../db.ts';
-import { invalidField, notFoundError } from '../errors.ts';
-import { jsonColumn, newId, nowIso, parseJsonColumn } from '../utils.ts';
+import type { Pool } from 'pg';
+import {
+  countFromRow,
+  queryOne,
+  queryRows,
+  toIsoTimestamp,
+  withTransaction,
+  type Queryable
+} from '../db.ts';
+import { invalidField, notFoundError, unmappableValueError } from '../errors.ts';
+import {
+  isPlainObject,
+  packRedistributionEvidence,
+  packSourceMetadata,
+  unpackRedistributionEvidence,
+  unpackSourceMetadata
+} from '../mapping.ts';
 import {
   assertOnlyKeys,
   expectObject,
@@ -22,30 +34,49 @@ const SOURCE_CATEGORIES: readonly SourceCategory[] = [
   'community_skill'
 ];
 
+const CAPTURED_SOURCE_KEYS = [
+  'source_id',
+  'title',
+  'category',
+  'provider',
+  'source_url',
+  'source_reference',
+  'authorization_confirmed_by_boyi',
+  'third_party_auto_fetched',
+  'boyi_authorization_effective',
+  'redistribution_authorization_evidence',
+  'redistribution_allowed',
+  'metadata'
+] as const;
+
 interface SourceRow {
   id: string;
-  title: string;
   category: SourceCategory;
+  title: string;
   provider: string;
   source_url: string | null;
   source_reference: string | null;
-  authorization_confirmed_by_boyi: number;
-  third_party_auto_fetched: number;
-  redistribution_authorization_evidence: string | null;
-  metadata_json: string;
-  created_at: string;
-  updated_at: string;
+  description: string;
+  provenance_type: string;
+  personal_authorized: boolean;
+  authorization_note: string;
+  redistribution_evidence: unknown;
+  metadata: unknown;
+  created_at: Date | string;
+  updated_at: Date | string;
+  snapshot_count?: number | string;
 }
 
 interface SnapshotRow {
   id: string;
   source_id: string;
-  snapshot_number: number;
-  raw_text: string;
+  version_no: number;
+  raw_title: string;
+  raw_content: string;
   content_sha256: string;
   byte_length: number;
-  captured_source_json: string;
-  created_at: string;
+  captured_source: unknown;
+  created_at: Date | string;
 }
 
 export interface CapturedSource {
@@ -106,6 +137,18 @@ export interface SourceSnapshotListResponse {
   offset: number;
 }
 
+const SOURCE_SELECT = `
+  SELECT s.*, (SELECT COUNT(*)::int FROM source_snapshots ss WHERE ss.source_id = s.id) AS snapshot_count
+  FROM sources s
+`;
+
+const SNAPSHOT_SELECT = `
+  SELECT ss.id, ss.source_id, ss.version_no, ss.raw_title, ss.raw_content,
+         ss.content_sha256, octet_length(ss.raw_content) AS byte_length,
+         ss.captured_source, ss.created_at
+  FROM source_snapshots ss
+`;
+
 function isSourceCategory(value: string): value is SourceCategory {
   return (SOURCE_CATEGORIES as readonly string[]).includes(value);
 }
@@ -118,31 +161,35 @@ function requireCategory(obj: JsonObject, field: string): SourceCategory {
   return value;
 }
 
+function isCompleteCapturedSource(value: unknown): value is CapturedSource {
+  if (!isPlainObject(value)) return false;
+  return CAPTURED_SOURCE_KEYS.every((key) => Object.prototype.hasOwnProperty.call(value, key));
+}
+
 function capturedSourceFromRow(row: SourceRow): CapturedSource {
-  const thirdParty = row.third_party_auto_fetched === 1;
-  const confirmedByBoyi = row.authorization_confirmed_by_boyi === 1;
-  const evidence = row.redistribution_authorization_evidence;
+  const thirdParty = row.provenance_type === 'third_party_auto_crawl';
+  const storedAuth = unpackSourceMetadata(row.metadata);
+  const confirmedByBoyi =
+    storedAuth.authorization_confirmed_by_boyi ?? (row.personal_authorized === true);
+  const evidence = unpackRedistributionEvidence(row.redistribution_evidence);
   return {
     source_id: row.id,
     title: row.title,
     category: row.category,
     provider: row.provider,
     source_url: row.source_url,
-    source_reference: row.source_reference,
+    source_reference: row.source_reference ?? null,
     authorization_confirmed_by_boyi: confirmedByBoyi,
     third_party_auto_fetched: thirdParty,
     boyi_authorization_effective: confirmedByBoyi && !thirdParty,
     redistribution_authorization_evidence: evidence,
     redistribution_allowed: typeof evidence === 'string' && evidence.trim().length > 0,
-    metadata: parseJsonColumn<JsonObject>(row.metadata_json)
+    metadata: storedAuth.metadata
   };
 }
 
-function sourceFromRow(db: DatabaseSync, row: SourceRow): SourceResponse {
+function sourceFromRow(row: SourceRow): SourceResponse {
   const captured = capturedSourceFromRow(row);
-  const countRow = db
-    .prepare('SELECT COUNT(*) AS count FROM source_snapshots WHERE source_id = ?')
-    .get(row.id) as unknown as { count: number };
   return {
     id: row.id,
     title: captured.title,
@@ -156,73 +203,67 @@ function sourceFromRow(db: DatabaseSync, row: SourceRow): SourceResponse {
     redistribution_authorization_evidence: captured.redistribution_authorization_evidence,
     redistribution_allowed: captured.redistribution_allowed,
     metadata: captured.metadata,
-    snapshot_count: countRow.count,
-    created_at: row.created_at,
-    updated_at: row.updated_at
+    snapshot_count: Number(row.snapshot_count ?? 0),
+    created_at: toIsoTimestamp(row.created_at),
+    updated_at: toIsoTimestamp(row.updated_at)
   };
 }
 
 function snapshotFromRow(row: SnapshotRow): SourceSnapshotResponse {
+  if (!isCompleteCapturedSource(row.captured_source)) {
+    throw unmappableValueError(
+      'captured_source',
+      `source_snapshot ${row.id} has no complete frozen captured_source object in source_snapshots.captured_source; ` +
+        'refusing to reconstruct it from the mutable sources row'
+    );
+  }
   return {
     id: row.id,
     source_id: row.source_id,
-    snapshot_number: row.snapshot_number,
-    raw_text: row.raw_text,
+    snapshot_number: row.version_no,
+    raw_text: row.raw_content,
     content_sha256: row.content_sha256,
-    byte_length: row.byte_length,
-    captured_source: parseJsonColumn<CapturedSource>(row.captured_source_json),
-    created_at: row.created_at
+    byte_length: Number(row.byte_length),
+    captured_source: row.captured_source,
+    created_at: toIsoTimestamp(row.created_at)
   };
 }
 
-function getSourceRow(db: DatabaseSync, sourceId: string): SourceRow {
-  const row = db.prepare('SELECT * FROM sources WHERE id = ?').get(sourceId) as unknown as
-    | SourceRow
-    | undefined;
+async function getSourceRow(db: Queryable, sourceId: string): Promise<SourceRow> {
+  const row = await queryOne<SourceRow>(db, `${SOURCE_SELECT} WHERE s.id = $1::uuid`, [sourceId]);
   if (!row) throw notFoundError('source', sourceId);
   return row;
 }
 
-function insertSnapshot(db: DatabaseSync, source: SourceRow, rawText: string): SourceSnapshotResponse {
-  const numberRow = db
-    .prepare('SELECT COALESCE(MAX(snapshot_number), 0) + 1 AS next_number FROM source_snapshots WHERE source_id = ?')
-    .get(source.id) as unknown as { next_number: number };
-  const snapshotId = newId();
-  const createdAt = nowIso();
-  const bytes = Buffer.from(rawText, 'utf8');
-  const contentSha256 = createHash('sha256').update(bytes).digest('hex');
-  const capturedSource = capturedSourceFromRow(source);
-  db.prepare(
-    `INSERT INTO source_snapshots (
-      id, source_id, snapshot_number, raw_text, content_sha256, byte_length,
-      captured_source_json, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
-  ).run(
-    snapshotId,
-    source.id,
-    numberRow.next_number,
-    rawText,
-    contentSha256,
-    bytes.byteLength,
-    jsonColumn(capturedSource),
-    createdAt
+async function insertSnapshot(
+  db: Queryable,
+  source: SourceRow,
+  rawText: string
+): Promise<SourceSnapshotResponse> {
+  const next = await queryOne<{ next_number: number }>(
+    db,
+    'SELECT COALESCE(MAX(version_no), 0) + 1 AS next_number FROM source_snapshots WHERE source_id = $1::uuid',
+    [source.id]
   );
-  return {
-    id: snapshotId,
-    source_id: source.id,
-    snapshot_number: numberRow.next_number,
-    raw_text: rawText,
-    content_sha256: contentSha256,
-    byte_length: bytes.byteLength,
-    captured_source: capturedSource,
-    created_at: createdAt
-  };
+  const snapshotNumber = Number(next?.next_number ?? 1);
+  const capturedSource = capturedSourceFromRow(source);
+  const row = await queryOne<SnapshotRow>(
+    db,
+    `INSERT INTO source_snapshots (
+       source_id, version_no, raw_title, raw_content, captured_by, metadata, captured_source
+     ) VALUES ($1::uuid, $2, $3, $4, 'api', '{}'::jsonb, $5::jsonb)
+     RETURNING id, source_id, version_no, raw_title, raw_content,
+               content_sha256, octet_length(raw_content) AS byte_length, captured_source, created_at`,
+    [source.id, snapshotNumber, source.title, rawText, JSON.stringify(capturedSource)]
+  );
+  if (!row) throw new Error('Failed to insert source snapshot');
+  return snapshotFromRow(row);
 }
 
-export function createSource(db: DatabaseSync, rawBody: unknown): {
+export async function createSource(pool: Pool, rawBody: unknown): Promise<{
   source: SourceResponse;
   snapshot: SourceSnapshotResponse;
-} {
+}> {
   const body = expectObject(rawBody);
   assertOnlyKeys(body, [
     'title',
@@ -249,50 +290,61 @@ export function createSource(db: DatabaseSync, rawBody: unknown): {
     optionalNullableString(body, 'redistribution_authorization_evidence', { maxLength: 4000 }) ?? null;
   const metadata = optionalObject(body, 'metadata');
 
-  return inTransaction(db, () => {
-    const sourceId = newId();
-    const createdAt = nowIso();
-    db.prepare(
+  return withTransaction(pool, async (client) => {
+    const inserted = await queryOne<SourceRow>(
+      client,
       `INSERT INTO sources (
-        id, title, category, provider, source_url, source_reference,
-        authorization_confirmed_by_boyi, third_party_auto_fetched,
-        redistribution_authorization_evidence, metadata_json, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(
-      sourceId,
-      title,
-      category,
-      provider,
-      sourceUrl,
-      sourceReference,
-      authorizationConfirmed ? 1 : 0,
-      thirdParty ? 1 : 0,
-      redistributionEvidence,
-      jsonColumn(metadata),
-      createdAt,
-      createdAt
+         category, title, provider, source_url, source_reference, description, provenance_type,
+         personal_authorized, authorization_note, redistribution_evidence, metadata
+       ) VALUES (
+         $1, $2, $3, $4, $5, '', $6, $7, '', $8::jsonb, $9::jsonb
+       )
+       RETURNING *`,
+      [
+        category,
+        title,
+        provider,
+        sourceUrl,
+        sourceReference,
+        thirdParty ? 'third_party_auto_crawl' : 'user_provided',
+        // A enforces: third_party_auto_crawl must not have personal_authorized = true.
+        // Preserve the raw B checkbox state in the metadata envelope and keep the A invariant.
+        thirdParty ? false : authorizationConfirmed,
+        packRedistributionEvidence(redistributionEvidence),
+        packSourceMetadata(metadata, authorizationConfirmed)
+      ]
     );
-    const sourceRow = getSourceRow(db, sourceId);
-    const snapshot = insertSnapshot(db, sourceRow, rawText);
-    return { source: sourceFromRow(db, sourceRow), snapshot };
+    if (!inserted) throw new Error('Failed to insert source');
+    const snapshot = await insertSnapshot(client, inserted, rawText);
+    const source = await getSourceRow(client, inserted.id);
+    return { source: sourceFromRow(source), snapshot };
   });
 }
 
-export function appendSnapshot(db: DatabaseSync, sourceId: string, rawBody: unknown): SourceSnapshotResponse {
+export async function appendSnapshot(
+  pool: Pool,
+  sourceId: string,
+  rawBody: unknown
+): Promise<SourceSnapshotResponse> {
   const body = expectObject(rawBody);
   assertOnlyKeys(body, ['raw_text']);
   const rawText = requiredString(body, 'raw_text', { maxLength: 5_000_000 });
-  return inTransaction(db, () => {
-    const sourceRow = getSourceRow(db, sourceId);
-    return insertSnapshot(db, sourceRow, rawText);
+  return withTransaction(pool, async (client) => {
+    const sourceRow = await queryOne<SourceRow>(
+      client,
+      'SELECT * FROM sources WHERE id = $1::uuid FOR UPDATE',
+      [sourceId]
+    );
+    if (!sourceRow) throw notFoundError('source', sourceId);
+    return insertSnapshot(client, sourceRow, rawText);
   });
 }
 
-export function getSource(db: DatabaseSync, sourceId: string): SourceResponse {
-  return sourceFromRow(db, getSourceRow(db, sourceId));
+export async function getSource(pool: Pool, sourceId: string): Promise<SourceResponse> {
+  return sourceFromRow(await getSourceRow(pool, sourceId));
 }
 
-export function listSources(db: DatabaseSync, params: URLSearchParams): SourceListResponse {
+export async function listSources(pool: Pool, params: URLSearchParams): Promise<SourceListResponse> {
   const { limit, offset } = parseListQuery(params);
   const categoryParam = params.get('category');
   let whereClause = '';
@@ -301,49 +353,59 @@ export function listSources(db: DatabaseSync, params: URLSearchParams): SourceLi
     if (!isSourceCategory(categoryParam)) {
       invalidField('query.category', `Must be one of: ${SOURCE_CATEGORIES.join(', ')}`, 'invalid_enum');
     }
-    whereClause = ' WHERE category = ?';
+    whereClause = ' WHERE s.category = $1';
     filterParams.push(categoryParam);
   }
-  const totalRow = db
-    .prepare(`SELECT COUNT(*) AS count FROM sources${whereClause}`)
-    .get(...filterParams) as unknown as { count: number };
-  const rows = db
-    .prepare(`SELECT * FROM sources${whereClause} ORDER BY created_at, rowid LIMIT ? OFFSET ?`)
-    .all(...filterParams, limit, offset) as unknown as SourceRow[];
+  const countSql = `SELECT COUNT(*)::int AS count FROM sources s${whereClause}`;
+  const totalRow = await queryOne<{ count: number }>(pool, countSql, filterParams);
+  const limitParam = filterParams.length + 1;
+  const offsetParam = filterParams.length + 2;
+  const rows = await queryRows<SourceRow>(
+    pool,
+    `${SOURCE_SELECT}${whereClause} ORDER BY s.created_at, s.id LIMIT $${limitParam} OFFSET $${offsetParam}`,
+    [...filterParams, limit, offset]
+  );
   return {
-    items: rows.map((row) => sourceFromRow(db, row)),
-    total: totalRow.count,
+    items: rows.map(sourceFromRow),
+    total: countFromRow(totalRow),
     limit,
     offset
   };
 }
 
-export function getSourceSnapshot(db: DatabaseSync, snapshotId: string): SourceSnapshotResponse {
-  const row = db.prepare('SELECT * FROM source_snapshots WHERE id = ?').get(snapshotId) as unknown as
-    | SnapshotRow
-    | undefined;
+export async function getSourceSnapshot(
+  pool: Pool,
+  snapshotId: string
+): Promise<SourceSnapshotResponse> {
+  const row = await queryOne<SnapshotRow>(
+    pool,
+    `${SNAPSHOT_SELECT} WHERE ss.id = $1::uuid`,
+    [snapshotId]
+  );
   if (!row) throw notFoundError('source_snapshot', snapshotId);
   return snapshotFromRow(row);
 }
 
-export function listSourceSnapshots(
-  db: DatabaseSync,
+export async function listSourceSnapshots(
+  pool: Pool,
   sourceId: string,
   params: URLSearchParams
-): SourceSnapshotListResponse {
-  const sourceRow = getSourceRow(db, sourceId);
+): Promise<SourceSnapshotListResponse> {
+  const sourceRow = await getSourceRow(pool, sourceId);
   const { limit, offset } = parseListQuery(params);
-  const totalRow = db
-    .prepare('SELECT COUNT(*) AS count FROM source_snapshots WHERE source_id = ?')
-    .get(sourceRow.id) as unknown as { count: number };
-  const rows = db
-    .prepare(
-      'SELECT * FROM source_snapshots WHERE source_id = ? ORDER BY snapshot_number, rowid LIMIT ? OFFSET ?'
-    )
-    .all(sourceRow.id, limit, offset) as unknown as SnapshotRow[];
+  const totalRow = await queryOne<{ count: number }>(
+    pool,
+    'SELECT COUNT(*)::int AS count FROM source_snapshots WHERE source_id = $1::uuid',
+    [sourceRow.id]
+  );
+  const rows = await queryRows<SnapshotRow>(
+    pool,
+    `${SNAPSHOT_SELECT} WHERE ss.source_id = $1::uuid ORDER BY ss.version_no, ss.id LIMIT $2 OFFSET $3`,
+    [sourceRow.id, limit, offset]
+  );
   return {
     items: rows.map(snapshotFromRow),
-    total: totalRow.count,
+    total: countFromRow(totalRow),
     limit,
     offset
   };

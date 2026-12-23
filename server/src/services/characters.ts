@@ -1,7 +1,14 @@
-import type { DatabaseSync } from 'node:sqlite';
-import { inTransaction } from '../db.ts';
-import { invalidField, notFoundError, validationError, validationDetail } from '../errors.ts';
-import { jsonColumn, newId, nowIso, parseJsonColumn } from '../utils.ts';
+import type { Pool } from 'pg';
+import {
+  countFromRow,
+  queryOne,
+  queryRows,
+  toIsoTimestamp,
+  withTransaction,
+  type Queryable
+} from '../db.ts';
+import { invalidField, notFoundError, validationDetail, validationError } from '../errors.ts';
+import { isPlainObject } from '../mapping.ts';
 import {
   assertOnlyKeys,
   expectObject,
@@ -12,30 +19,53 @@ import {
   requiredString,
   validateFixedAppearance,
   validateRelationships,
+  type JsonObject,
   type Relationship
 } from '../validation.ts';
 
-export interface CharacterRow {
+interface CharacterRow {
   id: string;
   name: string;
+  aliases: string[];
+  metadata: unknown;
+  default_costume_version_id: string | null;
+  created_at: Date | string;
+  updated_at: Date | string;
+}
+
+interface CharacterVersionRow {
+  id: string;
+  character_id: string;
+  version_no: number;
+  asset_version_id: string | null;
   personality: string;
   story: string;
   worldview: string;
-  relationships_json: string;
-  default_appearance_variant_id: string | null;
-  default_costume_version_id: string | null;
-  created_at: string;
-  updated_at: string;
+  created_at: Date | string;
 }
 
-export interface AppearanceVariantRecord {
+interface RawRelationshipRow {
   id: string;
   character_id: string;
-  version_number: number;
-  label: string;
+  character_version_id: string;
+  related_character_id: string | null;
+  related_name: string;
+  relationship_type: string;
   description: string;
-  fixed_appearance_json: string;
-  created_at: string;
+  created_at: Date | string;
+}
+
+interface AppearanceVariantRow {
+  id: string;
+  character_id: string;
+  version_no: number;
+  asset_version_id: string | null;
+  name: string;
+  description: string;
+  attributes: unknown;
+  is_default: boolean;
+  source_snapshot_id: string | null;
+  created_at: Date | string;
 }
 
 export interface AppearanceVariantResponse {
@@ -77,69 +107,109 @@ export interface AppearanceVariantListResponse {
   offset: number;
 }
 
-export function variantFromRecord(record: AppearanceVariantRecord): AppearanceVariantResponse {
+function variantFromRow(row: AppearanceVariantRow): AppearanceVariantResponse {
+  if (!isPlainObject(row.attributes)) {
+    throw new Error(`appearance_variant ${row.id} attributes must be a JSON object`);
+  }
   return {
-    id: record.id,
-    character_id: record.character_id,
-    version_number: record.version_number,
-    is_default: record.version_number === 1,
-    label: record.label,
-    description: record.description,
-    fixed_appearance: parseJsonColumn<Record<string, string>>(record.fixed_appearance_json),
-    created_at: record.created_at
+    id: row.id,
+    character_id: row.character_id,
+    version_number: row.version_no,
+    is_default: row.is_default === true,
+    label: row.name,
+    description: row.description,
+    fixed_appearance: row.attributes as Record<string, string>,
+    created_at: toIsoTimestamp(row.created_at)
   };
 }
 
-export function findAppearanceVariant(
-  db: DatabaseSync,
-  variantId: string
-): AppearanceVariantRecord | undefined {
-  return db.prepare('SELECT * FROM appearance_variants WHERE id = ?').get(variantId) as unknown as
-    | AppearanceVariantRecord
-    | undefined;
+async function findCharacterRow(db: Queryable, characterId: string): Promise<CharacterRow | undefined> {
+  return queryOne<CharacterRow>(db, 'SELECT * FROM characters WHERE id = $1::uuid', [characterId]);
 }
 
-export function findCharacterRow(db: DatabaseSync, characterId: string): CharacterRow | undefined {
-  return db.prepare('SELECT * FROM characters WHERE id = ?').get(characterId) as unknown as
-    | CharacterRow
-    | undefined;
-}
-
-function getCharacterRow(db: DatabaseSync, characterId: string): CharacterRow {
-  const row = findCharacterRow(db, characterId);
+async function requireCharacterRow(db: Queryable, characterId: string): Promise<CharacterRow> {
+  const row = await findCharacterRow(db, characterId);
   if (!row) throw notFoundError('character', characterId);
   return row;
 }
 
-function listVariantsForCharacter(db: DatabaseSync, characterId: string): AppearanceVariantResponse[] {
-  const rows = db
-    .prepare('SELECT * FROM appearance_variants WHERE character_id = ? ORDER BY version_number, rowid')
-    .all(characterId) as unknown as AppearanceVariantRecord[];
-  return rows.map(variantFromRecord);
+async function latestCharacterVersion(
+  db: Queryable,
+  characterId: string
+): Promise<CharacterVersionRow | undefined> {
+  return queryOne<CharacterVersionRow>(
+    db,
+    'SELECT * FROM character_versions WHERE character_id = $1::uuid ORDER BY version_no DESC LIMIT 1',
+    [characterId]
+  );
 }
 
-function characterFromRow(db: DatabaseSync, row: CharacterRow): CharacterResponse {
+async function rawRelationshipsForVersion(
+  db: Queryable,
+  versionId: string
+): Promise<RawRelationshipRow[]> {
+  return queryRows<RawRelationshipRow>(
+    db,
+    'SELECT * FROM character_relationships WHERE character_version_id = $1::uuid ORDER BY created_at, id',
+    [versionId]
+  );
+}
+
+function relationshipFromRow(row: RawRelationshipRow): Relationship {
   return {
-    id: row.id,
-    name: row.name,
-    personality: row.personality,
-    story: row.story,
-    worldview: row.worldview,
-    relationships: parseJsonColumn<Relationship[]>(row.relationships_json),
-    default_appearance_variant_id: row.default_appearance_variant_id,
-    default_costume_version_id: row.default_costume_version_id,
-    created_at: row.created_at,
-    updated_at: row.updated_at,
-    appearance_variants: listVariantsForCharacter(db, row.id)
+    related_character_id: row.related_character_id,
+    related_character_name: row.related_name,
+    relationship: row.relationship_type
   };
 }
 
-function validateRelationshipTargets(db: DatabaseSync, relationships: Relationship[]): void {
-  relationships.forEach((relationship, index) => {
-    if (relationship.related_character_id === null) return;
-    const exists = db
-      .prepare('SELECT 1 AS ok FROM characters WHERE id = ?')
-      .get(relationship.related_character_id);
+async function listVariantsForCharacter(
+  db: Queryable,
+  characterId: string
+): Promise<AppearanceVariantResponse[]> {
+  const rows = await queryRows<AppearanceVariantRow>(
+    db,
+    'SELECT * FROM appearance_variants WHERE character_id = $1::uuid ORDER BY version_no, id',
+    [characterId]
+  );
+  return rows.map(variantFromRow);
+}
+
+async function characterFromRow(db: Queryable, row: CharacterRow): Promise<CharacterResponse> {
+  const version = await latestCharacterVersion(db, row.id);
+  if (!version) {
+    throw new Error(`character ${row.id} has no immutable character_version row`);
+  }
+  const rawRelationships = await rawRelationshipsForVersion(db, version.id);
+  const variants = await listVariantsForCharacter(db, row.id);
+  const defaultVariant = variants.find((variant) => variant.is_default) ?? null;
+  return {
+    id: row.id,
+    name: row.name,
+    personality: version.personality,
+    story: version.story,
+    worldview: version.worldview,
+    relationships: rawRelationships.map(relationshipFromRow),
+    default_appearance_variant_id: defaultVariant ? defaultVariant.id : null,
+    default_costume_version_id: row.default_costume_version_id,
+    created_at: toIsoTimestamp(row.created_at),
+    updated_at: toIsoTimestamp(row.updated_at),
+    appearance_variants: variants
+  };
+}
+
+async function validateRelationshipTargets(
+  db: Queryable,
+  relationships: Relationship[]
+): Promise<void> {
+  for (let index = 0; index < relationships.length; index += 1) {
+    const relationship = relationships[index] as Relationship;
+    if (relationship.related_character_id === null) continue;
+    const exists = await queryOne<{ ok: number }>(
+      db,
+      'SELECT 1 AS ok FROM characters WHERE id = $1::uuid',
+      [relationship.related_character_id]
+    );
     if (!exists) {
       invalidField(
         `relationships[${index}].related_character_id`,
@@ -147,7 +217,7 @@ function validateRelationshipTargets(db: DatabaseSync, relationships: Relationsh
         'invalid_reference'
       );
     }
-  });
+  }
 }
 
 function validateAppearanceInput(raw: unknown): {
@@ -166,7 +236,53 @@ function validateAppearanceInput(raw: unknown): {
   return { label, description, fixedAppearance };
 }
 
-export function createCharacter(db: DatabaseSync, rawBody: unknown): CharacterResponse {
+async function insertCharacterAssetVersion(
+  db: Queryable,
+  characterId: string,
+  versionNo: number,
+  label: string,
+  payload: JsonObject
+): Promise<string> {
+  const row = await queryOne<{ id: string }>(
+    db,
+    `INSERT INTO asset_versions (asset_type, asset_id, version_no, label, payload)
+     VALUES ('character', $1::uuid, $2, $3, $4::jsonb)
+     RETURNING id`,
+    [characterId, versionNo, label, JSON.stringify(payload)]
+  );
+  if (!row) throw new Error('Failed to create character asset version');
+  return row.id;
+}
+
+async function insertAppearanceAssetVersion(
+  db: Queryable,
+  characterId: string,
+  versionNo: number,
+  label: string,
+  name: string,
+  description: string,
+  fixedAppearance: Record<string, string>,
+  isDefault: boolean
+): Promise<string> {
+  const payload: JsonObject = {
+    character_id: characterId,
+    name,
+    description,
+    attributes: fixedAppearance,
+    is_default: isDefault
+  };
+  const row = await queryOne<{ id: string }>(
+    db,
+    `INSERT INTO asset_versions (asset_type, asset_id, version_no, label, payload)
+     VALUES ('appearance_variant', $1::uuid, $2, $3, $4::jsonb)
+     RETURNING id`,
+    [characterId, versionNo, label, JSON.stringify(payload)]
+  );
+  if (!row) throw new Error('Failed to create appearance_variant asset version');
+  return row.id;
+}
+
+export async function createCharacter(pool: Pool, rawBody: unknown): Promise<CharacterResponse> {
   const body = expectObject(rawBody);
   assertOnlyKeys(body, [
     'name',
@@ -181,73 +297,142 @@ export function createCharacter(db: DatabaseSync, rawBody: unknown): CharacterRe
   const story = requiredString(body, 'story', { maxLength: 50000 });
   const worldview = requiredString(body, 'worldview', { maxLength: 20000 });
   const relationships = validateRelationships(body.relationships);
-  validateRelationshipTargets(db, relationships);
+  await validateRelationshipTargets(pool, relationships);
   const appearance = validateAppearanceInput(body.appearance);
 
-  return inTransaction(db, () => {
-    const characterId = newId();
-    const variantId = newId();
-    const createdAt = nowIso();
-    db.prepare(
-      `INSERT INTO characters (
-        id, name, personality, story, worldview, relationships_json,
-        default_appearance_variant_id, default_costume_version_id, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    ).run(
-      characterId,
-      name,
-      personality,
-      story,
-      worldview,
-      jsonColumn(relationships),
-      variantId,
-      null,
-      createdAt,
-      createdAt
+  return withTransaction(pool, async (client) => {
+    const character = await queryOne<CharacterRow>(
+      client,
+      "INSERT INTO characters (name, metadata) VALUES ($1, '{}'::jsonb) RETURNING *",
+      [name]
     );
-    db.prepare(
-      `INSERT INTO appearance_variants (
-        id, character_id, version_number, label, description, fixed_appearance_json, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?)`
-    ).run(
-      variantId,
-      characterId,
+    if (!character) throw new Error('Failed to insert character');
+
+    const characterAssetVersionId = await insertCharacterAssetVersion(
+      client,
+      character.id,
       1,
+      `${name} v1`,
+      { character_id: character.id, name, personality, story, worldview }
+    );
+    const version = await queryOne<CharacterVersionRow>(
+      client,
+      `INSERT INTO character_versions (
+         character_id, version_no, asset_version_id, personality, story, worldview
+       ) VALUES ($1::uuid, 1, $2::uuid, $3, $4, $5)
+       RETURNING *`,
+      [character.id, characterAssetVersionId, personality, story, worldview]
+    );
+    if (!version) throw new Error('Failed to insert character version v1');
+
+    for (const relationship of relationships) {
+      await client.query(
+        `INSERT INTO character_relationships (
+           character_id, character_version_id, related_character_id,
+           related_name, relationship_type, description
+         ) VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, '')`,
+        [
+          character.id,
+          version.id,
+          relationship.related_character_id,
+          relationship.related_character_name,
+          relationship.relationship
+        ]
+      );
+    }
+
+    const appearanceAssetVersionId = await insertAppearanceAssetVersion(
+      client,
+      character.id,
+      1,
+      `${name} 外觀：${appearance.label} v1`,
       appearance.label,
       appearance.description,
-      jsonColumn(appearance.fixedAppearance),
-      createdAt
+      appearance.fixedAppearance,
+      true
     );
-    return characterFromRow(db, getCharacterRow(db, characterId));
+    await queryOne(
+      client,
+      `INSERT INTO appearance_variants (
+         character_id, version_no, asset_version_id, name, description,
+         attributes, is_default, source_snapshot_id
+       ) VALUES ($1::uuid, 1, $2::uuid, $3, $4, $5::jsonb, true, NULL)
+       RETURNING id`,
+      [
+        character.id,
+        appearanceAssetVersionId,
+        appearance.label,
+        appearance.description,
+        JSON.stringify(appearance.fixedAppearance)
+      ]
+    );
+
+    return characterFromRow(client, await requireCharacterRow(client, character.id));
   });
 }
 
-export function getCharacter(db: DatabaseSync, characterId: string): CharacterResponse {
-  return characterFromRow(db, getCharacterRow(db, characterId));
+export async function getCharacter(pool: Pool, characterId: string): Promise<CharacterResponse> {
+  return characterFromRow(pool, await requireCharacterRow(pool, characterId));
 }
 
-export function listCharacters(db: DatabaseSync, params: URLSearchParams): CharacterListResponse {
+export async function listCharacters(
+  pool: Pool,
+  params: URLSearchParams
+): Promise<CharacterListResponse> {
   const { limit, offset } = parseListQuery(params);
-  const totalRow = db.prepare('SELECT COUNT(*) AS count FROM characters').get() as unknown as {
-    count: number;
-  };
-  const rows = db
-    .prepare('SELECT * FROM characters ORDER BY created_at, rowid LIMIT ? OFFSET ?')
-    .all(limit, offset) as unknown as CharacterRow[];
+  const totalRow = await queryOne<{ count: number }>(pool, 'SELECT COUNT(*)::int AS count FROM characters');
+  const rows = await queryRows<CharacterRow>(
+    pool,
+    'SELECT * FROM characters ORDER BY created_at, id LIMIT $1 OFFSET $2',
+    [limit, offset]
+  );
+  const items: CharacterResponse[] = [];
+  for (const row of rows) {
+    items.push(await characterFromRow(pool, row));
+  }
   return {
-    items: rows.map((row) => characterFromRow(db, row)),
-    total: totalRow.count,
+    items,
+    total: countFromRow(totalRow),
     limit,
     offset
   };
 }
 
-export function updateCharacter(
-  db: DatabaseSync,
+async function validateCostumeVersionForCharacterUpdate(
+  db: Queryable,
+  costumeVersionId: string,
+  characterId: string
+): Promise<void> {
+  const version = await queryOne<{
+    id: string;
+    costume_id: string;
+  }>(
+    db,
+    'SELECT id, costume_id FROM costume_versions WHERE id = $1::uuid',
+    [costumeVersionId]
+  );
+  if (!version) {
+    invalidField('default_costume_version_id', 'Costume version does not exist', 'invalid_reference');
+  }
+  const links = await queryRows<{ character_id: string }>(
+    db,
+    'SELECT character_id FROM character_costumes WHERE costume_id = $1::uuid',
+    [version.costume_id]
+  );
+  if (links.length > 0 && !links.some((link) => link.character_id === characterId)) {
+    invalidField(
+      'default_costume_version_id',
+      'Costume version belongs to a different character',
+      'invalid_reference'
+    );
+  }
+}
+
+export async function updateCharacter(
+  pool: Pool,
   characterId: string,
   rawBody: unknown
-): CharacterResponse {
-  const existing = getCharacterRow(db, characterId);
+): Promise<CharacterResponse> {
   const body = expectObject(rawBody);
   const immutableFields: Record<string, string> = {
     fixed_appearance: 'Fixed appearance is immutable; create a new appearance variant instead',
@@ -265,72 +450,124 @@ export function updateCharacter(
     throw validationError([validationDetail('body', 'required', 'At least one updatable field is required')]);
   }
 
-  const updates: string[] = [];
-  const values: Array<string | null> = [];
-  if (body.name !== undefined) {
-    updates.push('name = ?');
-    values.push(requiredString(body, 'name', { maxLength: 500 }));
-  }
-  if (body.personality !== undefined) {
-    updates.push('personality = ?');
-    values.push(requiredString(body, 'personality', { maxLength: 20000 }));
-  }
-  if (body.story !== undefined) {
-    updates.push('story = ?');
-    values.push(requiredString(body, 'story', { maxLength: 50000 }));
-  }
-  if (body.worldview !== undefined) {
-    updates.push('worldview = ?');
-    values.push(requiredString(body, 'worldview', { maxLength: 20000 }));
-  }
-  if (body.relationships !== undefined) {
-    const relationships = validateRelationships(body.relationships);
-    validateRelationshipTargets(db, relationships);
-    updates.push('relationships_json = ?');
-    values.push(jsonColumn(relationships));
-  }
+  const name = body.name !== undefined ? requiredString(body, 'name', { maxLength: 500 }) : undefined;
+  const personality =
+    body.personality !== undefined
+      ? requiredString(body, 'personality', { maxLength: 20000 })
+      : undefined;
+  const story =
+    body.story !== undefined ? requiredString(body, 'story', { maxLength: 50000 }) : undefined;
+  const worldview =
+    body.worldview !== undefined
+      ? requiredString(body, 'worldview', { maxLength: 20000 })
+      : undefined;
+  const relationships =
+    body.relationships !== undefined ? validateRelationships(body.relationships) : undefined;
   const costumeVersionId = optionalNullableUuid(body, 'default_costume_version_id');
-  if (costumeVersionId !== undefined) {
-    if (costumeVersionId !== null) {
-      const versionRow = db
-        .prepare(
-          `SELECT cv.id, c.character_id AS costume_character_id
-           FROM costume_versions cv JOIN costumes c ON c.id = cv.costume_id
-           WHERE cv.id = ?`
-        )
-        .get(costumeVersionId) as unknown as
-        | { id: string; costume_character_id: string | null }
-        | undefined;
-      if (!versionRow) {
-        invalidField('default_costume_version_id', 'Costume version does not exist', 'invalid_reference');
-      }
-      if (versionRow.costume_character_id !== null && versionRow.costume_character_id !== characterId) {
-        invalidField(
-          'default_costume_version_id',
-          'Costume version belongs to a different character',
-          'invalid_reference'
-        );
+  if (relationships !== undefined) {
+    await validateRelationshipTargets(pool, relationships);
+  }
+
+  return withTransaction(pool, async (client) => {
+    const existing = await queryOne<CharacterRow>(
+      client,
+      'SELECT * FROM characters WHERE id = $1::uuid FOR UPDATE',
+      [characterId]
+    );
+    if (!existing) throw notFoundError('character', characterId);
+
+    const currentVersion = await latestCharacterVersion(client, characterId);
+    if (!currentVersion) {
+      throw new Error(`character ${characterId} has no immutable character_version row`);
+    }
+
+    if (costumeVersionId !== undefined && costumeVersionId !== null) {
+      await validateCostumeVersionForCharacterUpdate(client, costumeVersionId, characterId);
+    }
+
+    if (name !== undefined) {
+      await client.query('UPDATE characters SET name = $1 WHERE id = $2::uuid', [
+        name,
+        characterId
+      ]);
+    }
+
+    if (costumeVersionId !== undefined) {
+      await client.query(
+        'UPDATE characters SET default_costume_version_id = $1::uuid WHERE id = $2::uuid',
+        [costumeVersionId, characterId]
+      );
+    }
+
+    const needsNewVersion =
+      personality !== undefined ||
+      story !== undefined ||
+      worldview !== undefined ||
+      relationships !== undefined;
+    if (needsNewVersion) {
+      const nextPersonality = personality ?? currentVersion.personality;
+      const nextStory = story ?? currentVersion.story;
+      const nextWorldview = worldview ?? currentVersion.worldview;
+      const added = await queryOne<{ id: string }>(
+        client,
+        'SELECT ais_add_character_version($1::uuid, $2, $3, $4, NULL) AS id',
+        [characterId, nextPersonality, nextStory, nextWorldview]
+      );
+      if (!added) throw new Error('Failed to add immutable character version');
+      const newVersion = await queryOne<CharacterVersionRow>(
+        client,
+        'SELECT * FROM character_versions WHERE id = $1::uuid',
+        [added.id]
+      );
+      if (!newVersion) throw new Error('Failed to load immutable character version');
+
+      if (relationships !== undefined) {
+        for (const relationship of relationships) {
+          await client.query(
+            `INSERT INTO character_relationships (
+               character_id, character_version_id, related_character_id,
+               related_name, relationship_type, description
+             ) VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, '')`,
+            [
+              characterId,
+              newVersion.id,
+              relationship.related_character_id,
+              relationship.related_character_name,
+              relationship.relationship
+            ]
+          );
+        }
+      } else {
+        const existingRelationships = await rawRelationshipsForVersion(client, currentVersion.id);
+        for (const relationship of existingRelationships) {
+          await client.query(
+            `INSERT INTO character_relationships (
+               character_id, character_version_id, related_character_id,
+               related_name, relationship_type, description
+             ) VALUES ($1::uuid, $2::uuid, $3::uuid, $4, $5, $6)`,
+            [
+              characterId,
+              newVersion.id,
+              relationship.related_character_id,
+              relationship.related_name,
+              relationship.relationship_type,
+              relationship.description
+            ]
+          );
+        }
       }
     }
-    updates.push('default_costume_version_id = ?');
-    values.push(costumeVersionId);
-  }
 
-  updates.push('updated_at = ?');
-  values.push(nowIso());
-  db.prepare(`UPDATE characters SET ${updates.join(', ')} WHERE id = ?`).run(
-    ...values,
-    existing.id
-  );
-  return getCharacter(db, characterId);
+    await client.query('UPDATE characters SET updated_at = now() WHERE id = $1::uuid', [characterId]);
+    return characterFromRow(client, await requireCharacterRow(client, characterId));
+  });
 }
 
-export function createAppearanceVariant(
-  db: DatabaseSync,
+export async function createAppearanceVariant(
+  pool: Pool,
   characterId: string,
   rawBody: unknown
-): AppearanceVariantResponse {
-  getCharacterRow(db, characterId);
+): Promise<AppearanceVariantResponse> {
   const body = expectObject(rawBody);
   assertOnlyKeys(body, ['label', 'description', 'fixed_appearance']);
   const label = requiredString(body, 'label', { maxLength: 500 });
@@ -340,60 +577,83 @@ export function createAppearanceVariant(
     'fixed_appearance'
   );
 
-  return inTransaction(db, () => {
-    const nextRow = db
-      .prepare(
-        'SELECT COALESCE(MAX(version_number), 0) + 1 AS next_version FROM appearance_variants WHERE character_id = ?'
-      )
-      .get(characterId) as unknown as { next_version: number };
-    const variantId = newId();
-    const createdAt = nowIso();
-    db.prepare(
-      `INSERT INTO appearance_variants (
-        id, character_id, version_number, label, description, fixed_appearance_json, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?)`
-    ).run(
-      variantId,
+  return withTransaction(pool, async (client) => {
+    const character = await queryOne<CharacterRow>(
+      client,
+      'SELECT * FROM characters WHERE id = $1::uuid FOR UPDATE',
+      [characterId]
+    );
+    if (!character) throw notFoundError('character', characterId);
+    const next = await queryOne<{ next_version: number }>(
+      client,
+      'SELECT COALESCE(MAX(version_no), 0) + 1 AS next_version FROM appearance_variants WHERE character_id = $1::uuid',
+      [characterId]
+    );
+    const versionNo = Number(next?.next_version ?? 1);
+    const assetVersionId = await insertAppearanceAssetVersion(
+      client,
       characterId,
-      nextRow.next_version,
+      versionNo,
+      `${character.name} 外觀：${label} v${versionNo}`,
       label,
       description,
-      jsonColumn(fixedAppearance),
-      createdAt
+      fixedAppearance,
+      false
     );
-    const record = findAppearanceVariant(db, variantId);
-    if (!record) throw new Error('Failed to load created appearance variant');
-    return variantFromRecord(record);
+    const row = await queryOne<AppearanceVariantRow>(
+      client,
+      `INSERT INTO appearance_variants (
+         character_id, version_no, asset_version_id, name, description,
+         attributes, is_default, source_snapshot_id
+       ) VALUES ($1::uuid, $2, $3::uuid, $4, $5, $6::jsonb, false, NULL)
+       RETURNING *`,
+      [
+        characterId,
+        versionNo,
+        assetVersionId,
+        label,
+        description,
+        JSON.stringify(fixedAppearance)
+      ]
+    );
+    if (!row) throw new Error('Failed to load created appearance variant');
+    return variantFromRow(row);
   });
 }
 
-export function getAppearanceVariant(
-  db: DatabaseSync,
+export async function getAppearanceVariant(
+  pool: Pool,
   variantId: string
-): AppearanceVariantResponse {
-  const record = findAppearanceVariant(db, variantId);
-  if (!record) throw notFoundError('appearance_variant', variantId);
-  return variantFromRecord(record);
+): Promise<AppearanceVariantResponse> {
+  const row = await queryOne<AppearanceVariantRow>(
+    pool,
+    'SELECT * FROM appearance_variants WHERE id = $1::uuid',
+    [variantId]
+  );
+  if (!row) throw notFoundError('appearance_variant', variantId);
+  return variantFromRow(row);
 }
 
-export function listAppearanceVariants(
-  db: DatabaseSync,
+export async function listAppearanceVariants(
+  pool: Pool,
   characterId: string,
   params: URLSearchParams
-): AppearanceVariantListResponse {
-  getCharacterRow(db, characterId);
+): Promise<AppearanceVariantListResponse> {
+  await requireCharacterRow(pool, characterId);
   const { limit, offset } = parseListQuery(params);
-  const totalRow = db
-    .prepare('SELECT COUNT(*) AS count FROM appearance_variants WHERE character_id = ?')
-    .get(characterId) as unknown as { count: number };
-  const rows = db
-    .prepare(
-      'SELECT * FROM appearance_variants WHERE character_id = ? ORDER BY version_number, rowid LIMIT ? OFFSET ?'
-    )
-    .all(characterId, limit, offset) as unknown as AppearanceVariantRecord[];
+  const totalRow = await queryOne<{ count: number }>(
+    pool,
+    'SELECT COUNT(*)::int AS count FROM appearance_variants WHERE character_id = $1::uuid',
+    [characterId]
+  );
+  const rows = await queryRows<AppearanceVariantRow>(
+    pool,
+    'SELECT * FROM appearance_variants WHERE character_id = $1::uuid ORDER BY version_no, id LIMIT $2 OFFSET $3',
+    [characterId, limit, offset]
+  );
   return {
-    items: rows.map(variantFromRecord),
-    total: totalRow.count,
+    items: rows.map(variantFromRow),
+    total: countFromRow(totalRow),
     limit,
     offset
   };

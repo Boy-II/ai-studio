@@ -43,3 +43,15 @@ export function notFoundError(resource: string, id: string): ApiError {
 export function conflictError(message: string): ApiError {
   return new ApiError(409, 'conflict', message);
 }
+
+export function unmappableValueError(field: string, message: string): ApiError {
+  return new ApiError(409, 'unmappable_value', message, [
+    validationDetail(field, 'unmappable_value', message)
+  ]);
+}
+
+export function blockedUntilDbaError(field: string, message: string): ApiError {
+  return new ApiError(501, 'blocked_pending_dba', message, [
+    validationDetail(field, 'blocked_pending_dba', message)
+  ]);
+}

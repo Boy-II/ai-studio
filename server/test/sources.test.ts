@@ -118,6 +118,12 @@ describe('source preservation API', () => {
     assert.equal(thirdParty.json.source.boyi_authorization_effective, false);
     assert.equal(thirdParty.json.snapshot.captured_source.boyi_authorization_effective, false);
     assert.equal(thirdParty.json.source.redistribution_allowed, false);
+    const thirdPartyRow = await server.api.db.query(
+      'SELECT provenance_type, personal_authorized FROM sources WHERE id = $1::uuid',
+      [thirdParty.json.source.id]
+    );
+    assert.equal(thirdPartyRow.rows[0].provenance_type, 'third_party_auto_crawl');
+    assert.equal(thirdPartyRow.rows[0].personal_authorized, false);
 
     const defaulted = await request(server.baseUrl, 'POST', '/api/v1/sources', {
       title: '預設未確認授權',
@@ -129,6 +135,11 @@ describe('source preservation API', () => {
     assert.equal(defaulted.json.source.authorization_confirmed_by_boyi, false);
     assert.equal(defaulted.json.source.boyi_authorization_effective, false);
     assert.equal(defaulted.json.source.third_party_auto_fetched, false);
+    const defaultedRow = await server.api.db.query(
+      'SELECT personal_authorized FROM sources WHERE id = $1::uuid',
+      [defaulted.json.source.id]
+    );
+    assert.equal(defaultedRow.rows[0].personal_authorized, false);
 
     const redistribution = await request(server.baseUrl, 'POST', '/api/v1/sources', {
       title: '另有再散布授權證據',
@@ -162,17 +173,117 @@ describe('source preservation API', () => {
       assert.equal(response.headers.get('allow'), 'GET');
     }
 
-    assert.throws(() => {
-      server.api.db
-        .prepare('UPDATE source_snapshots SET raw_text = ? WHERE id = ?')
-        .run('竄改', snapshotId);
-    }, /source_snapshots_are_immutable/);
-    assert.throws(() => {
-      server.api.db.prepare('DELETE FROM source_snapshots WHERE id = ?').run(snapshotId);
-    }, /source_snapshots_are_immutable/);
+    await assert.rejects(
+      server.api.db.query('UPDATE source_snapshots SET raw_content = $1 WHERE id = $2::uuid', [
+        '竄改',
+        snapshotId
+      ]),
+      /immutable/
+    );
+    await assert.rejects(
+      server.api.db.query('DELETE FROM source_snapshots WHERE id = $1::uuid', [snapshotId]),
+      /immutable/
+    );
 
     const still = await request(server.baseUrl, 'GET', `/api/v1/source_snapshots/${snapshotId}`);
     assert.equal(still.json.raw_text, '原始文字不得改寫');
+  });
+
+  it('persists complete captured_source once, keeps it frozen after source updates, and rejects incomplete/legacy objects', async () => {
+    const created = await request(server.baseUrl, 'POST', '/api/v1/sources', {
+      title: '凍結來源',
+      category: 'official_skill',
+      provider: '柏毅',
+      source_url: 'https://example.invalid/frozen',
+      source_reference: '凍結來源 §1',
+      authorization_confirmed_by_boyi: true,
+      metadata: { imported_from: 'manual_paste' },
+      raw_text: '凍結原文'
+    });
+    assert.equal(created.status, 201);
+    const sourceId = created.json.source.id;
+    const snapshot = created.json.snapshot;
+    assert.equal(snapshot.captured_source.source_reference, '凍結來源 §1');
+    assert.equal(snapshot.captured_source.boyi_authorization_effective, true);
+    assert.deepEqual(snapshot.captured_source.metadata, { imported_from: 'manual_paste' });
+
+    const stored = await server.api.db.query(
+      'SELECT captured_source FROM source_snapshots WHERE id = $1::uuid',
+      [snapshot.id]
+    );
+    assert.deepEqual(stored.rows[0].captured_source, snapshot.captured_source);
+    const sourceRow = await server.api.db.query(
+      'SELECT source_reference FROM sources WHERE id = $1::uuid',
+      [sourceId]
+    );
+    assert.equal(sourceRow.rows[0].source_reference, '凍結來源 §1');
+
+    await server.api.db.query(
+      "UPDATE sources SET title = '已改來源標題', provider = '已改提供者' WHERE id = $1::uuid",
+      [sourceId]
+    );
+    const snapshotAfterSourceUpdate = await request(server.baseUrl, 'GET', `/api/v1/source_snapshots/${snapshot.id}`);
+    assert.equal(snapshotAfterSourceUpdate.status, 200);
+    assert.deepEqual(snapshotAfterSourceUpdate.json, snapshot);
+    assert.equal(snapshotAfterSourceUpdate.json.captured_source.title, '凍結來源');
+    assert.equal((await request(server.baseUrl, 'GET', `/api/v1/sources/${sourceId}`)).json.title, '已改來源標題');
+
+    const rejectsInputCapturedSource = await request(
+      server.baseUrl,
+      'POST',
+      `/api/v1/sources/${sourceId}/snapshots`,
+      { raw_text: '下一版', captured_source: { title: '不完整' } }
+    );
+    assert.equal(rejectsInputCapturedSource.status, 400);
+    assert.equal(rejectsInputCapturedSource.json.error.code, 'validation_error');
+    assert.equal(rejectsInputCapturedSource.json.error.details[0].code, 'unknown_field');
+
+    const incompleteInsert = await server.api.db.query(
+      `INSERT INTO source_snapshots (source_id, version_no, raw_title, raw_content, captured_by, metadata, captured_source)
+       VALUES ($1::uuid, 2, 't', 'incomplete probe', 'test', '{}'::jsonb, '{"title":"only"}'::jsonb)
+       RETURNING id`,
+      [sourceId]
+    );
+    const incompleteGet = await request(
+      server.baseUrl,
+      'GET',
+      `/api/v1/source_snapshots/${incompleteInsert.rows[0].id}`
+    );
+    assert.equal(incompleteGet.status, 409);
+    assert.equal(incompleteGet.json.error.code, 'unmappable_value');
+
+    const legacyGet = await request(
+      server.baseUrl,
+      'GET',
+      '/api/v1/source_snapshots/20000000-0000-4000-8000-000000000001'
+    );
+    assert.equal(legacyGet.status, 409);
+    assert.equal(legacyGet.json.error.code, 'unmappable_value');
+    assert.equal(legacyGet.json.error.details[0].field, 'captured_source');
+  });
+
+  it('computes byte_length with PostgreSQL octet_length for Traditional Chinese and emoji', async () => {
+    const rawText = '雨夜咖啡館🎨';
+    const created = await request(server.baseUrl, 'POST', '/api/v1/sources', {
+      title: '繁中 emoji 位元組',
+      category: 'personal_prompt',
+      provider: '柏毅',
+      raw_text: rawText
+    });
+    assert.equal(created.status, 201);
+    const snapshot = created.json.snapshot;
+    assert.equal(snapshot.raw_text, rawText);
+    assert.equal(snapshot.byte_length, Buffer.byteLength(rawText, 'utf8'));
+    assert.equal(snapshot.byte_length, 19);
+    assert.notEqual(snapshot.byte_length, Array.from(rawText).length);
+    const computed = await server.api.db.query(
+      `SELECT octet_length(raw_content)::int AS bytes, char_length(raw_content)::int AS chars
+       FROM source_snapshots WHERE id = $1::uuid`,
+      [snapshot.id]
+    );
+    assert.equal(computed.rows[0].bytes, snapshot.byte_length);
+    assert.equal(computed.rows[0].chars, 6);
+    assert.notEqual(computed.rows[0].bytes, computed.rows[0].chars);
   });
 
   it('validates source input and malformed JSON', async () => {

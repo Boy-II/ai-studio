@@ -83,7 +83,7 @@ describe('characters, appearance variants, and versioned costumes API', () => {
 
     const list = await request(server.baseUrl, 'GET', '/api/v1/characters');
     assert.equal(list.status, 200);
-    assert.equal(list.json.total, 2);
+    assert.ok(list.json.total >= 2, 'fixture character may also be present');
     assert.equal(list.json.items.some((item: any) => item.id === character.id), true);
 
     const missingTarget = await request(server.baseUrl, 'POST', '/api/v1/characters', {
@@ -166,14 +166,17 @@ describe('characters, appearance variants, and versioned costumes API', () => {
       assert.equal(response.status, 405);
       assert.equal(response.json.error.code, 'method_not_allowed');
     }
-    assert.throws(() => {
-      server.api.db
-        .prepare('UPDATE appearance_variants SET label = ? WHERE id = ?')
-        .run('改寫', v1.id);
-    }, /appearance_variants_are_immutable/);
-    assert.throws(() => {
-      server.api.db.prepare('DELETE FROM appearance_variants WHERE id = ?').run(v1.id);
-    }, /appearance_variants_are_immutable/);
+    await assert.rejects(
+      server.api.db.query('UPDATE appearance_variants SET name = $1 WHERE id = $2::uuid', [
+        '改寫',
+        v1.id
+      ]),
+      /immutable/
+    );
+    await assert.rejects(
+      server.api.db.query('DELETE FROM appearance_variants WHERE id = $1::uuid', [v1.id]),
+      /immutable/
+    );
 
     const forbiddenPatch = await request(server.baseUrl, 'PATCH', `/api/v1/characters/${characterId}`, {
       fixed_appearance: { hair: '直接覆寫' }
@@ -276,14 +279,17 @@ describe('characters, appearance variants, and versioned costumes API', () => {
       assert.equal(response.status, 405);
       assert.equal(response.json.error.code, 'method_not_allowed');
     }
-    assert.throws(() => {
-      server.api.db
-        .prepare('UPDATE costume_versions SET description = ? WHERE id = ?')
-        .run('覆寫舊版', v1.id);
-    }, /costume_versions_are_immutable/);
-    assert.throws(() => {
-      server.api.db.prepare('DELETE FROM costume_versions WHERE id = ?').run(v1.id);
-    }, /costume_versions_are_immutable/);
+    await assert.rejects(
+      server.api.db.query('UPDATE costume_versions SET description = $1 WHERE id = $2::uuid', [
+        '覆寫舊版',
+        v1.id
+      ]),
+      /immutable/
+    );
+    await assert.rejects(
+      server.api.db.query('DELETE FROM costume_versions WHERE id = $1::uuid', [v1.id]),
+      /immutable/
+    );
 
     const defaultCostume = await request(server.baseUrl, 'PATCH', `/api/v1/characters/${characterId}`, {
       default_costume_version_id: v2.json.id
