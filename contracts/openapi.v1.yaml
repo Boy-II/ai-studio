@@ -1,0 +1,1985 @@
+openapi: 3.1.0
+info:
+  title: AI Studio P0 Core API
+  version: 0.1.0
+  description: |
+    AI Studio P0 first-batch core backend contract (local single-user workstation).
+    Persistence is PostgreSQL only, using the formal A-group p0/data commit 58645f1 nine migrations (0000-0008,
+    including 0006_scenes_instances and 0007_approval_integrity approval/delete integrity; no SQLite).
+    Scene/instance endpoints are implemented against 0006; B API exposes no rules/templates approval routes, so
+    0007 affects A DB approval/delete protections and SECURITY DEFINER functions/role tests only; all verification
+    uses isolated disposable PG 17.11 clusters without pgvector only.
+    New source snapshots must persist a complete non-NULL frozen captured_source object (including computed
+    fields at capture time, never reconstructed from mutable sources); API rejects incomplete/unknown captured_source
+    input fields and legacy NULL rows return 409 unmappable_value. byte_length remains octet_length(raw_content)
+    UTF-8 bytes with no new column. Costume association uses character_costumes: 0 links = global, removing the last
+    link makes it global, and adding the first link to a global costume referenced by other characters is rejected.
+    B creates a character with default_costume_version_id NULL, links the costume via character_costumes, then
+    PATCHes the default; a direct characters INSERT with non-NULL default only accepts a global costume.
+    Scene instance updates reject id, scene_id, character_id and created_at (updated_at is service/trigger-managed).
+    Canonical redistribution evidence aligns C 022d83d and DBA ruling: new writes store only
+    {reference (non-empty<=2000), allows_redistribution (boolean)} or {} for null in sources.redistribution_evidence;
+    invalid objects/unknown keys/missing fields return 400 and write nothing; no JSON string/wrapper is written.
+    redistribution_status is allowed|denied|not_evaluated and never changes selected_local/cloud_endpoint_send_eligible
+    (eligibility follows C 022d83d acquisition_mode + self_confirmed; third-party auto-fetched is local+cloud eligible
+    with self_confirmed=false and never inherits personal confirmation or redistribution). Reads fail closed:
+    {}/JSON null/SQL NULL/legacy JSON string/malformed values -> redistribution_evidence=null, redistribution_status=
+    not_evaluated (legacy string raw text may remain in deprecated redistribution_authorization_evidence for display;
+    deprecated redistribution_allowed is true only when status=="allowed"). Old frozen snapshots are not rewritten.
+    New POST /api/v1/sources writes with third_party_auto_fetched=true and authorization_confirmed_by_boyi=true
+    (or any equivalent confirmation alias if accepted) are rejected 422 authorization_inheritance_forbidden and write no
+    rows; third_party_auto_fetched=true with confirmation false/omitted remains 201 and local/cloud eligible with
+    self_confirmed/boyi_authorization_effective false. Pre-existing frozen snapshots (including third-party raw
+    confirmed=true with effective=false or legacy string evidence) remain readable and sendable using frozen
+    captured_source values, never inheriting confirmation from mutable sources.
+    POST /api/v1/analysis/submissions sends only to configured loopback stubs, per eligible item, with minimal payload
+    (no authorization/redistribution/metadata/credentials); blocked cloud items make zero endpoint calls with no fallback.
+
+    Canonical external contract (G blockers 6-8; B owns this OpenAPI):
+    - B owns POST/GET /api/v1/sources with the flat snake_case SourceCreateRequest schema (source_url/source_reference
+      are sanitized before persistence: userinfo, fragment and sensitive query params removed; invalid URLs 400).
+      C's nested acquisition_mode/authorization.self_confirmed shape is not accepted on /api/v1/sources; C HTTP must
+      move to an internal/non-/api/v1 prefix or adopt B's schema and B error envelope. F mock /collections maps to
+      B /sources + /analysis/submissions; F must not send raw source_url credentials.
+    - Unified error envelope: {"error":{"code":<ErrorCode>,"message":string,"details":[{field,code,message}]}};
+      details is always an array (C currently uses an object and invalid_request on 400; F mock details must align).
+    - Canonical enums (A DB authoritative): CandidateKind=vocabulary|model_rule|layout_template (C template ->
+      layout_template); ApprovalStatus=pending_approval|approved|rejected (F pending/returned map to
+      pending_approval/rejected; C adds rejected -> A 0007 reject); VerificationStatus=pending|verified|rejected
+      (F returned -> rejected); CandidateStatus=returned_pending|routed_vocabulary|pending_approval|approved|rejected;
+      VocabularyBatchStatus=active|rolled_back; AnalysisBatchStatus=open|running|completed|failed;
+      ModelApplicability=generic|anima|moss|krea2|h3_image (F adds generic); RuleType=model_rule|layout_template.
+    - Single rollback path: POST /api/v1/vocabulary-batches/{batch_id}/rollback (A README canonical; F
+      /vocabulary_batches/{id}/rollback and C /vocabulary/batches/{id}/rollback must align). Rules decisions use
+      POST /api/v1/rules/{rule_id}/approve and POST /api/v1/rules/{rule_id}/reject (A 0007 ais_approve_* /
+      ais_reject_*); there is deliberately no /api/v1/rules/{rule_id}/return route (F must remove/replace /return).
+      Governance routes require independent AI_STUDIO_APPROVER_DATABASE_URL (login member of ai_studio_approver;
+      never app fallback) plus server-side operator token->actor identity (Authorization: Bearer token only); unset or
+      invalid identity/connection fails closed 403 forbidden, and request body actor is never accepted. Frontends must
+      never hardcode or persist operator tokens; proxies must not unconditionally inject tokens or trust
+      Origin/Referer/X-Forwarded-* as identity; deployment must supply Authorization: Bearer via controlled server-side
+      identity verification/injection or an equivalent trusted flow. Same-origin/proxy headers without a valid token
+      still return 403 with no state change.
+      A provisioning p0-data 58645f1: ai_studio_owner owns public objects/runs migrations; ai_studio_app has exact
+      14-table SELECT/INSERT plus listed UPDATE/DELETE and ais_add_character_version only (no UPDATE sources, no
+      governance rights); ai_studio_approver (NOLOGIN, never granted to app) holds approval/rollback EXECUTE and
+      SELECT-only vocabulary tables (0008 rollback function is SECURITY DEFINER search_path=public, pg_temp; no
+      vocabulary UPDATE/INSERT for approver; search sync trigger runs as owner SECURITY DEFINER). Migrations 0000-0008
+      are the nine formal migrations (0008 does not modify 0000-0007). R1/R1-B1 plain source_reference additionally
+      allows common fullwidth punctuation ，。、：；「」『』《》〈〉（）！？—…・ while URL query allowlists remain
+      ASCII-only and all credential/scheme/ASCII = ? & % < > guards remain; fullwidth meta ＝＆％＜＞ are rejected
+      (fullwidth ？ remains valid plain-reference punctuation), scheme/credential guards run on NFKC and decoded
+      variants for safety decisions only (rejecting dangerous javascript：/data：/file：/vbscript： and uncleaned
+      scheme:// URLs such as https：//... or ｊａｖａｓｃｒｉｐｔ:, token＝abc etc.) without a generic scheme-prefix bar on
+      ordinary/Chinese labels; original accepted strings are stored unchanged.
+
+    Shared conventions:
+    - All resource identifiers are server-generated UUID strings.
+    - All JSON field names use snake_case.
+    - All routes are versioned under /api/v1.
+    - Immutable records (source snapshots, appearance variants, costume versions) are append-only.
+      Unsupported mutating HTTP methods on their routes return 405 method_not_allowed.
+    - Scene instances may only change appearance_variant_id, costume_version_id, action, position and panel.
+      Fixed appearance belongs to the immutable appearance variant selected from the character asset.
+    - Actual external cloud submission/LLM calls remain out of scope; only local loopback analysis submission stubs
+      are supported via POST /api/v1/analysis/submissions. Canvas ruler, export and final palette features are out of scope.
+servers:
+  - url: http://127.0.0.1:8787
+    description: Local workstation default
+tags:
+  - name: Health
+  - name: Sources
+  - name: Characters
+  - name: Costumes
+  - name: Scenes
+  - name: SceneInstances
+  - name: Analysis
+  - name: Governance
+paths:
+  /api/v1/health:
+    get:
+      tags: [Health]
+      operationId: getHealth
+      summary: Health check
+      responses:
+        '200':
+          description: Service is running
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+  /api/v1/sources:
+    post:
+      tags: [Sources]
+      operationId: createSource
+      summary: Preserve a source and its first immutable source snapshot
+      description: |
+        Atomically creates a source record and snapshot_number 1 containing the exact raw_text.
+        authorization_confirmed_by_boyi defaults to false (safe default while the UI default is pending decision).
+        Third-party auto-fetched material never inherits boyi authorization: boyi_authorization_effective is false when
+        third_party_auto_fetched is true. New writes with third_party_auto_fetched=true AND
+        authorization_confirmed_by_boyi=true return 422 authorization_inheritance_forbidden before any INSERT, writing
+        neither source nor snapshot rows (never silently downgraded). third_party_auto_fetched=true with
+        authorization_confirmed_by_boyi=false/omitted remains 201 and local/cloud eligible with self_confirmed=false.
+        Only flat snake_case fields are accepted (no nested authorization.self_confirmed alias; unknown fields return
+        400 validation_error). There is no source PATCH/PUT/DELETE route (405 method_not_allowed); appending snapshots
+        only accepts raw_text and cannot set or inherit authorization flags.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SourceCreateRequest'
+      responses:
+        '201':
+          description: Source and immutable snapshot created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SourceCreateResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '422':
+          description: Forbidden authorization inheritance (third-party_auto_fetched=true with authorization_confirmed_by_boyi=true); no rows written
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+    get:
+      tags: [Sources]
+      operationId: listSources
+      summary: List sources
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Offset'
+        - name: category
+          in: query
+          required: false
+          schema:
+            $ref: '#/components/schemas/SourceCategory'
+      responses:
+        '200':
+          description: Source list
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SourceListResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+  /api/v1/sources/{source_id}:
+    get:
+      tags: [Sources]
+      operationId: getSource
+      summary: Get a source
+      parameters:
+        - $ref: '#/components/parameters/SourceId'
+      responses:
+        '200':
+          description: Source record
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Source'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+  /api/v1/sources/{source_id}/snapshots:
+    post:
+      tags: [Sources]
+      operationId: appendSourceSnapshot
+      summary: Append a new immutable snapshot to a source
+      parameters:
+        - $ref: '#/components/parameters/SourceId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SourceSnapshotCreateRequest'
+      responses:
+        '201':
+          description: New immutable snapshot
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SourceSnapshot'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+    get:
+      tags: [Sources]
+      operationId: listSourceSnapshots
+      summary: List immutable snapshots of a source
+      parameters:
+        - $ref: '#/components/parameters/SourceId'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Offset'
+      responses:
+        '200':
+          description: Snapshot list
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SourceSnapshotListResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /api/v1/source_snapshots/{snapshot_id}:
+    get:
+      tags: [Sources]
+      operationId: getSourceSnapshot
+      summary: Get an immutable source snapshot
+      description: Source snapshots are append-only. PATCH, PUT and DELETE return 405.
+      parameters:
+        - $ref: '#/components/parameters/SnapshotId'
+      responses:
+        '200':
+          description: Source snapshot
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SourceSnapshot'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+  /api/v1/characters:
+    post:
+      tags: [Characters]
+      operationId: createCharacter
+      summary: Create a character with its immutable baseline appearance variant v1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CharacterCreateRequest'
+      responses:
+        '201':
+          description: Character created with appearance variant v1
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Character'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+    get:
+      tags: [Characters]
+      operationId: listCharacters
+      summary: List characters with their appearance variants
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Offset'
+      responses:
+        '200':
+          description: Character list
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CharacterListResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+  /api/v1/characters/{character_id}:
+    get:
+      tags: [Characters]
+      operationId: getCharacter
+      summary: Get a character with all immutable appearance variants
+      parameters:
+        - $ref: '#/components/parameters/CharacterId'
+      responses:
+        '200':
+          description: Character record
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Character'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    patch:
+      tags: [Characters]
+      operationId: updateCharacter
+      summary: Update writable character profile fields
+      description: |
+        Only name, personality, story, worldview, relationships and default_costume_version_id are writable.
+        Fixed appearance is immutable and cannot be overwritten here; create a new appearance variant instead.
+      parameters:
+        - $ref: '#/components/parameters/CharacterId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CharacterUpdateRequest'
+      responses:
+        '200':
+          description: Updated character
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Character'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /api/v1/characters/{character_id}/appearance_variants:
+    post:
+      tags: [Characters]
+      operationId: createAppearanceVariant
+      summary: Append an immutable appearance variant (v2, v3, ...)
+      parameters:
+        - $ref: '#/components/parameters/CharacterId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AppearanceVariantCreateRequest'
+      responses:
+        '201':
+          description: Appearance variant created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AppearanceVariant'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    get:
+      tags: [Characters]
+      operationId: listAppearanceVariants
+      summary: List immutable appearance variants of a character
+      parameters:
+        - $ref: '#/components/parameters/CharacterId'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Offset'
+      responses:
+        '200':
+          description: Appearance variant list
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AppearanceVariantListResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /api/v1/appearance_variants/{variant_id}:
+    get:
+      tags: [Characters]
+      operationId: getAppearanceVariant
+      summary: Get an immutable appearance variant
+      description: Appearance variants are immutable. PATCH, PUT and DELETE return 405.
+      parameters:
+        - $ref: '#/components/parameters/VariantId'
+      responses:
+        '200':
+          description: Appearance variant
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AppearanceVariant'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+  /api/v1/costumes:
+    post:
+      tags: [Costumes]
+      operationId: createCostume
+      summary: Create an independent costume asset with version v1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CostumeCreateRequest'
+      responses:
+        '201':
+          description: Costume and version v1 created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Costume'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+    get:
+      tags: [Costumes]
+      operationId: listCostumes
+      summary: List independent costume assets with all versions
+      parameters:
+        - name: character_id
+          in: query
+          required: false
+          description: Optional filter for costumes associated with a character.
+          schema:
+            type: string
+            format: uuid
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Offset'
+      responses:
+        '200':
+          description: Costume list
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CostumeListResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+  /api/v1/costumes/{costume_id}:
+    get:
+      tags: [Costumes]
+      operationId: getCostume
+      summary: Get a costume with all versions
+      description: Costume versions are immutable. Mutating costume version records is not supported.
+      parameters:
+        - $ref: '#/components/parameters/CostumeId'
+      responses:
+        '200':
+          description: Costume
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Costume'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+  /api/v1/costumes/{costume_id}/versions:
+    post:
+      tags: [Costumes]
+      operationId: createCostumeVersion
+      summary: Append a new immutable costume version (v2, v3, ...)
+      parameters:
+        - $ref: '#/components/parameters/CostumeId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CostumeVersionCreateRequest'
+      responses:
+        '201':
+          description: Costume version created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CostumeVersion'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    get:
+      tags: [Costumes]
+      operationId: listCostumeVersions
+      summary: List all immutable versions of a costume
+      parameters:
+        - $ref: '#/components/parameters/CostumeId'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Offset'
+      responses:
+        '200':
+          description: Costume version list
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CostumeVersionListResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /api/v1/costume_versions/{version_id}:
+    get:
+      tags: [Costumes]
+      operationId: getCostumeVersion
+      summary: Get an immutable costume version
+      description: Costume versions are immutable; old versions remain retrievable. PATCH, PUT and DELETE return 405.
+      parameters:
+        - $ref: '#/components/parameters/VersionId'
+      responses:
+        '200':
+          description: Costume version
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CostumeVersion'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+  /api/v1/analysis/submissions:
+    post:
+      tags: [Analysis]
+      operationId: submitAnalysis
+      summary: Submit eligible source snapshots to a configured loopback analysis stub
+      description: |
+        Per-item eligibility follows C 022d83d (local always eligible; cloud eligible for confirmed manual or
+        third-party auto-fetched material). Blocked items (e.g. unconfirmed manual to cloud) return status blocked,
+        endpoint_call_attempted false, error cloud_endpoint_not_eligible, zero endpoint calls and no fallback.
+        Third-party raw authorization_confirmed_by_boyi=true is never treated as self_confirmed=true.
+        Pre-existing frozen snapshots (including legacy third-party raw confirmed=true/effective=false or legacy string
+        evidence) remain readable and sendable; eligibility uses frozen captured_source values, never mutable sources.
+        Endpoints must be configured as loopback http(s) stubs (AI_STUDIO_LOCAL_ENDPOINT_URL / AI_STUDIO_CLOUD_ENDPOINT_URL);
+        external hosts and credentialed URLs are refused. Request credentials/secret keys are rejected with 400 invalid_credentials.
+        Request-level 404 item_not_found / 409 unmappable_legacy / 422 snapshot_source_mismatch or
+        authorization_inheritance_forbidden are validated before any endpoint call. No persistent submission audit row is created.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AnalysisSubmissionRequest'
+      responses:
+        '200':
+          description: Per-item submission results
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AnalysisSubmissionResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: Legacy/unmappable source or snapshot
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+        '422':
+          description: Snapshot/source mismatch or forbidden authorization inheritance
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ErrorResponse'
+  /api/v1/vocabulary-batches/{batch_id}/rollback:
+    post:
+      tags: [Governance]
+      operationId: rollbackVocabularyBatch
+      summary: Roll back a vocabulary batch (indicator-only, idempotent)
+      description: |
+        Canonical single rollback path (A README path; F /vocabulary_batches/{id}/rollback and C
+        /vocabulary/batches/{id}/rollback must align to this path). Routes only to A
+        ais_rollback_vocabulary_batch (no direct UPDATE/DELETE): disables batch entries and marks the batch
+        rolled_back without deleting rows or altering snapshots; idempotent. Requires server-side authenticated
+        operator (Authorization: Bearer <token> mapped to a trusted actor server-side; actor is never read from
+        request body) AND independent AI_STUDIO_APPROVER_DATABASE_URL (login role member of ai_studio_approver,
+        not the app pool). Unset/invalid operator identity or approver connection fails closed 403 forbidden with
+        no fallback to ai_studio_app; default app role has no governance execution rights.
+      parameters:
+        - $ref: '#/components/parameters/BatchId'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/VocabularyBatchRollbackRequest'
+      responses:
+        '200':
+          description: Rollback result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VocabularyBatchRollbackResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+  /api/v1/rules/{rule_id}/approve:
+    post:
+      tags: [Governance]
+      operationId: approveRuleVersion
+      summary: Approve a model rule or layout template version (canonical)
+      description: |
+        Canonical approval route mapping A 0007 ais_approve_model_rule_version or
+        ais_approve_layout_template_version (selected by resolving rule_id in model_rule_versions or
+        layout_template_versions). rule_id is the rule/template version UUID; optional reason only (actor is
+        never accepted in body). Idempotent when already approved; rejected versions conflict 409. Requires
+        server-side authenticated operator (Authorization: Bearer <token> mapped server-side to trusted actor)
+        and independent AI_STUDIO_APPROVER_DATABASE_URL login member of ai_studio_approver; unset/invalid fails
+        closed 403 forbidden without falling back to ai_studio_app.
+      parameters:
+        - $ref: '#/components/parameters/RuleId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RuleDecisionRequest'
+      responses:
+        '200':
+          description: Rule/template version approval result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RuleApprovalResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+  /api/v1/rules/{rule_id}/reject:
+    post:
+      tags: [Governance]
+      operationId: rejectRuleVersion
+      summary: Reject a model rule or layout template version (canonical; replaces F /return)
+      description: |
+        Canonical rejection route mapping A 0007 ais_reject_model_rule_version or
+        ais_reject_layout_template_version (selected by resolving rule_id in model_rule_versions or
+        layout_template_versions). approval_status becomes rejected (approved_at/by null); event recorded by
+        the SECURITY DEFINER A function. Optional reason only; actor comes from server-side authenticated
+        operator identity (Authorization: Bearer token -> trusted actor), never request body. There is intentionally
+        no /api/v1/rules/{rule_id}/return route; F must use /reject. Requires independent
+        AI_STUDIO_APPROVER_DATABASE_URL login member of ai_studio_approver; unset/invalid fails closed 403
+        forbidden without falling back to ai_studio_app.
+      parameters:
+        - $ref: '#/components/parameters/RuleId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RuleDecisionRequest'
+      responses:
+        '200':
+          description: Rule/template version rejection result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RuleApprovalResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+  /api/v1/scenes:
+    post:
+      tags: [Scenes]
+      operationId: createScene
+      summary: Create a scene container for isolated scene instances
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SceneCreateRequest'
+      responses:
+        '201':
+          description: Scene created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Scene'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+    get:
+      tags: [Scenes]
+      operationId: listScenes
+      summary: List scenes
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Offset'
+      responses:
+        '200':
+          description: Scene list
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SceneListResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+  /api/v1/scenes/{scene_id}:
+    get:
+      tags: [Scenes]
+      operationId: getScene
+      summary: Get a scene
+      description: Scenes are created and read in this batch; other methods return 405.
+      parameters:
+        - $ref: '#/components/parameters/SceneId'
+      responses:
+        '200':
+          description: Scene
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Scene'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/MethodNotAllowed'
+  /api/v1/scenes/{scene_id}/instances:
+    post:
+      tags: [SceneInstances]
+      operationId: createSceneInstance
+      summary: Add an isolated scene instance of a character
+      description: |
+        No seven-instance limit applies; any number of instances (including 8+ of the same character) is supported.
+        If appearance_variant_id is omitted or null, the character default appearance variant (v1) is used.
+        If costume_version_id is omitted, the character default costume version is used (null if none);
+        an explicit null sets no costume. The instance can only select an immutable variant/version and set
+        action, position and panel; fixed appearance is read-only and comes from the selected variant.
+      parameters:
+        - $ref: '#/components/parameters/SceneId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SceneInstanceCreateRequest'
+      responses:
+        '201':
+          description: Scene instance created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SceneInstance'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    get:
+      tags: [SceneInstances]
+      operationId: listSceneInstances
+      summary: List instances of a scene in creation order
+      parameters:
+        - $ref: '#/components/parameters/SceneId'
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Offset'
+      responses:
+        '200':
+          description: Scene instance list
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SceneInstanceListResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+  /api/v1/instances/{instance_id}:
+    get:
+      tags: [SceneInstances]
+      operationId: getSceneInstance
+      summary: Get one isolated scene instance with read-only resolved appearance
+      parameters:
+        - $ref: '#/components/parameters/InstanceId'
+      responses:
+        '200':
+          description: Scene instance
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SceneInstance'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    patch:
+      tags: [SceneInstances]
+      operationId: updateSceneInstance
+      summary: Update only mutable fields of one scene instance
+      description: |
+        Only appearance_variant_id, costume_version_id, action, position and panel are accepted.
+        Sending character_id, fixed_appearance, appearance_variant or other character fields is rejected with 400
+        immutable_field and never mutates the character or sibling instances. appearance_variant_id null resets to
+        the character default variant v1; costume_version_id null clears the costume.
+      parameters:
+        - $ref: '#/components/parameters/InstanceId'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SceneInstanceUpdateRequest'
+      responses:
+        '200':
+          description: Updated scene instance
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SceneInstance'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+    delete:
+      tags: [SceneInstances]
+      operationId: deleteSceneInstance
+      summary: Delete one scene instance without affecting sibling instances or the character
+      parameters:
+        - $ref: '#/components/parameters/InstanceId'
+      responses:
+        '204':
+          description: Scene instance deleted
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '404':
+          $ref: '#/components/responses/NotFound'
+components:
+  parameters:
+    Limit:
+      name: limit
+      in: query
+      required: false
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 500
+        default: 100
+    Offset:
+      name: offset
+      in: query
+      required: false
+      schema:
+        type: integer
+        minimum: 0
+        default: 0
+    SourceId:
+      name: source_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    SnapshotId:
+      name: snapshot_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    CharacterId:
+      name: character_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    VariantId:
+      name: variant_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    CostumeId:
+      name: costume_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    VersionId:
+      name: version_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    SceneId:
+      name: scene_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    InstanceId:
+      name: instance_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    BatchId:
+      name: batch_id
+      in: path
+      required: true
+      schema:
+        type: string
+        format: uuid
+    RuleId:
+      name: rule_id
+      in: path
+      required: true
+      description: A model_rule_versions.id or layout_template_versions.id UUID (rule/template version id).
+      schema:
+        type: string
+        format: uuid
+  responses:
+    BadRequest:
+      description: Validation error or invalid JSON
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    NotFound:
+      description: Resource not found
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    MethodNotAllowed:
+      description: Method not allowed, including mutations of immutable resources
+      headers:
+        Allow:
+          schema:
+            type: string
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    PayloadTooLarge:
+      description: Request body exceeds the configured limit
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    Forbidden:
+      description: Database role lacks EXECUTE/privilege for the operation (SQLSTATE 42501 mapped to 403 forbidden)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    Conflict:
+      description: State conflict (e.g., approving a rejected version or rejecting an approved version)
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+  schemas:
+    HealthResponse:
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [ok]
+    ErrorDetail:
+      type: object
+      additionalProperties: false
+      required: [field, code, message]
+      properties:
+        field:
+          type: string
+        code:
+          type: string
+        message:
+          type: string
+    ErrorCode:
+      type: string
+      description: |
+        Unified top-level B error code set. Common detail codes inside details[].code include
+        invalid_type, invalid_value, invalid_url, invalid_uuid, invalid_enum, invalid_key,
+        invalid_reference, required, too_short, too_long, out_of_range, unknown_field,
+        immutable_field, conflict, legacy_field_not_writable, not_found, unmappable_value.
+      enum:
+        - validation_error
+        - invalid_json
+        - invalid_path_parameter
+        - invalid_request
+        - invalid_credentials
+        - authorization_inheritance_forbidden
+        - not_found
+        - item_not_found
+        - method_not_allowed
+        - payload_too_large
+        - conflict
+        - unmappable_value
+        - unmappable_legacy
+        - snapshot_source_mismatch
+        - forbidden
+        - blocked_pending_dba
+        - internal_error
+    ErrorResponse:
+      type: object
+      additionalProperties: false
+      required: [error]
+      properties:
+        error:
+          type: object
+          additionalProperties: false
+          required: [code, message, details]
+          properties:
+            code:
+              $ref: '#/components/schemas/ErrorCode'
+            message:
+              type: string
+            details:
+              type: array
+              items:
+                $ref: '#/components/schemas/ErrorDetail'
+    CandidateKind:
+      type: string
+      description: Canonical candidate kind (C template maps to layout_template; F already uses layout_template).
+      enum: [vocabulary, model_rule, layout_template]
+    ApprovalStatus:
+      type: string
+      description: Canonical approval status from A 0002/0007 (F pending/returned map to pending_approval/rejected; C adds rejected).
+      enum: [pending_approval, approved, rejected]
+    VerificationStatus:
+      type: string
+      description: Canonical verification status from A vocabulary_entries (F returned maps to rejected).
+      enum: [pending, verified, rejected]
+    CandidateStatus:
+      type: string
+      description: Canonical candidate workflow status (C existing four plus rejected for A 0007 reject mapping).
+      enum: [returned_pending, routed_vocabulary, pending_approval, approved, rejected]
+    VocabularyBatchStatus:
+      type: string
+      description: Canonical vocabulary batch status (A vocabulary_batches check; F matches).
+      enum: [active, rolled_back]
+    AnalysisBatchStatus:
+      type: string
+      description: Canonical analysis batch status (union alignment for C open/running/completed and F running/completed/failed).
+      enum: [open, running, completed, failed]
+    ModelApplicability:
+      type: string
+      description: Canonical model applicability enum including generic (F BaseModelId adds generic; C already matches).
+      enum: [generic, anima, moss, krea2, h3_image]
+    RuleType:
+      type: string
+      description: Canonical rule/template kind (C template maps to layout_template).
+      enum: [model_rule, layout_template]
+    VocabularyBatchRollbackRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        reason:
+          type: [string, 'null']
+          maxLength: 2000
+          description: Optional reason recorded with the rollback event. Actor is supplied by trusted server-side operator auth, never request body.
+    VocabularyBatchRollbackResponse:
+      type: object
+      additionalProperties: false
+      required: [batch_id, batch_code, rolled_back_entry_count, already_rolled_back, rolled_back_at]
+      properties:
+        batch_id:
+          type: string
+          format: uuid
+        batch_code:
+          type: string
+        rolled_back_entry_count:
+          type: integer
+          minimum: 0
+        already_rolled_back:
+          type: boolean
+        rolled_back_at:
+          type: string
+          format: date-time
+    RuleDecisionRequest:
+      type: object
+      additionalProperties: false
+      description: |
+        Optional reason only. Actor is supplied by verified server-side operator identity
+        (Authorization: Bearer token mapped to trusted actor) and maps to A p_actor; client-supplied actor is
+        rejected as unknown_field and never trusted.
+      properties:
+        reason:
+          type: [string, 'null']
+          maxLength: 2000
+    RuleApprovalResponse:
+      type: object
+      additionalProperties: false
+      required: [rule_id, kind, approval_status, approved_at, approved_by]
+      properties:
+        rule_id:
+          type: string
+          format: uuid
+          description: Same rule/template version UUID as the path parameter.
+        kind:
+          $ref: '#/components/schemas/RuleType'
+        approval_status:
+          $ref: '#/components/schemas/ApprovalStatus'
+        approved_at:
+          type: [string, 'null']
+          format: date-time
+        approved_by:
+          type: [string, 'null']
+    SourceCategory:
+      type: string
+      enum: [personal_prompt, official_skill, community_skill]
+    FixedAppearance:
+      type: object
+      description: Free-form fixed appearance attributes. Immutable once stored on an appearance variant.
+      minProperties: 1
+      additionalProperties:
+        type: string
+    Relationship:
+      type: object
+      additionalProperties: false
+      required: [related_character_id, related_character_name, relationship]
+      properties:
+        related_character_id:
+          type: [string, 'null']
+          format: uuid
+        related_character_name:
+          type: string
+        relationship:
+          type: string
+    AppearanceVariant:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - character_id
+        - version_number
+        - is_default
+        - label
+        - description
+        - fixed_appearance
+        - created_at
+      properties:
+        id:
+          type: string
+          format: uuid
+        character_id:
+          type: string
+          format: uuid
+        version_number:
+          type: integer
+          minimum: 1
+        is_default:
+          type: boolean
+          description: True only for the immutable baseline version v1.
+        label:
+          type: string
+        description:
+          type: string
+        fixed_appearance:
+          $ref: '#/components/schemas/FixedAppearance'
+        created_at:
+          type: string
+          format: date-time
+    AppearanceVariantCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [label, fixed_appearance]
+      properties:
+        label:
+          type: string
+        description:
+          type: [string, 'null']
+        fixed_appearance:
+          $ref: '#/components/schemas/FixedAppearance'
+    CharacterAppearanceInput:
+      type: object
+      additionalProperties: false
+      required: [label, fixed_appearance]
+      properties:
+        label:
+          type: string
+        description:
+          type: [string, 'null']
+        fixed_appearance:
+          $ref: '#/components/schemas/FixedAppearance'
+    CharacterCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [name, personality, story, worldview, appearance]
+      properties:
+        name:
+          type: string
+        personality:
+          type: string
+        story:
+          type: string
+        worldview:
+          type: string
+        relationships:
+          type: array
+          items:
+            $ref: '#/components/schemas/Relationship'
+        appearance:
+          $ref: '#/components/schemas/CharacterAppearanceInput'
+    CharacterUpdateRequest:
+      type: object
+      additionalProperties: false
+      description: At least one property is required. Fixed appearance fields are intentionally absent and rejected with 400 immutable_field.
+      minProperties: 1
+      properties:
+        name:
+          type: string
+        personality:
+          type: string
+        story:
+          type: string
+        worldview:
+          type: string
+        relationships:
+          type: array
+          items:
+            $ref: '#/components/schemas/Relationship'
+        default_costume_version_id:
+          type: [string, 'null']
+          format: uuid
+          description: Set only to a costume version associated with this character via character_costumes (or a global costume with 0 links). B flows create the character first (default NULL), link the costume, then PATCH here; direct characters INSERT with non-NULL default only accepts a global costume.
+    Character:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - name
+        - personality
+        - story
+        - worldview
+        - relationships
+        - default_appearance_variant_id
+        - default_costume_version_id
+        - created_at
+        - updated_at
+        - appearance_variants
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        personality:
+          type: string
+        story:
+          type: string
+        worldview:
+          type: string
+        relationships:
+          type: array
+          items:
+            $ref: '#/components/schemas/Relationship'
+        default_appearance_variant_id:
+          type: [string, 'null']
+          format: uuid
+        default_costume_version_id:
+          type: [string, 'null']
+          format: uuid
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+        appearance_variants:
+          type: array
+          items:
+            $ref: '#/components/schemas/AppearanceVariant'
+    CharacterListResponse:
+      type: object
+      additionalProperties: false
+      required: [items, total, limit, offset]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Character'
+        total:
+          type: integer
+        limit:
+          type: integer
+        offset:
+          type: integer
+    AppearanceVariantListResponse:
+      type: object
+      additionalProperties: false
+      required: [items, total, limit, offset]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/AppearanceVariant'
+        total:
+          type: integer
+        limit:
+          type: integer
+        offset:
+          type: integer
+    RedistributionEvidence:
+      type: object
+      additionalProperties: false
+      required: [reference, allows_redistribution]
+      properties:
+        reference:
+          type: string
+          minLength: 1
+          maxLength: 2000
+        allows_redistribution:
+          type: boolean
+    RedistributionStatus:
+      type: string
+      enum: [allowed, denied, not_evaluated]
+    CapturedSource:
+      type: object
+      additionalProperties: false
+      required:
+        - source_id
+        - title
+        - category
+        - provider
+        - source_url
+        - source_reference
+        - authorization_confirmed_by_boyi
+        - third_party_auto_fetched
+        - boyi_authorization_effective
+        - redistribution_authorization_evidence
+        - redistribution_allowed
+        - redistribution_evidence
+        - redistribution_status
+        - metadata
+      properties:
+        source_id:
+          type: string
+          format: uuid
+        title:
+          type: string
+        category:
+          $ref: '#/components/schemas/SourceCategory'
+        provider:
+          type: string
+        source_url:
+          type: [string, 'null']
+        source_reference:
+          type: [string, 'null']
+        authorization_confirmed_by_boyi:
+          type: boolean
+        third_party_auto_fetched:
+          type: boolean
+        boyi_authorization_effective:
+          type: boolean
+          description: True only when authorization_confirmed_by_boyi and not third_party_auto_fetched.
+        redistribution_authorization_evidence:
+          type: [string, 'null']
+          description: Deprecated read/display compatibility only; canonical reference for C object, raw legacy string for legacy JSON string rows, null for no/malformed evidence; never used to infer allowed.
+        redistribution_allowed:
+          type: boolean
+          description: Deprecated boolean; strictly derived as redistribution_status == "allowed"; legacy string/malformed/not_evaluated/denied are false.
+        redistribution_evidence:
+          oneOf:
+            - $ref: '#/components/schemas/RedistributionEvidence'
+            - type: 'null'
+          description: Canonical C evidence; null for no evidence, legacy JSON string, or malformed stored values (fail-closed, no inference).
+        redistribution_status:
+          $ref: '#/components/schemas/RedistributionStatus'
+          description: Derived only from separate canonical evidence; never inherited from personal confirmation and never affects endpoint send eligibility.
+        metadata:
+          type: object
+    Source:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - title
+        - category
+        - provider
+        - source_url
+        - source_reference
+        - authorization_confirmed_by_boyi
+        - third_party_auto_fetched
+        - boyi_authorization_effective
+        - redistribution_authorization_evidence
+        - redistribution_allowed
+        - redistribution_evidence
+        - redistribution_status
+        - metadata
+        - snapshot_count
+        - created_at
+        - updated_at
+      properties:
+        id:
+          type: string
+          format: uuid
+        title:
+          type: string
+        category:
+          $ref: '#/components/schemas/SourceCategory'
+        provider:
+          type: string
+        source_url:
+          type: [string, 'null']
+        source_reference:
+          type: [string, 'null']
+        authorization_confirmed_by_boyi:
+          type: boolean
+        third_party_auto_fetched:
+          type: boolean
+        boyi_authorization_effective:
+          type: boolean
+        redistribution_authorization_evidence:
+          type: [string, 'null']
+          description: Deprecated read/display compatibility only; canonical reference for C object, raw legacy string for legacy JSON string rows, null for no/malformed evidence; never used to infer allowed.
+        redistribution_allowed:
+          type: boolean
+          description: Deprecated boolean; strictly derived as redistribution_status == "allowed"; legacy string/malformed/not_evaluated/denied are false.
+        redistribution_evidence:
+          oneOf:
+            - $ref: '#/components/schemas/RedistributionEvidence'
+            - type: 'null'
+          description: Canonical C evidence; null for no evidence, legacy JSON string, or malformed stored values (fail-closed, no inference).
+        redistribution_status:
+          $ref: '#/components/schemas/RedistributionStatus'
+          description: Derived only from separate canonical evidence; never inherited from personal confirmation and never affects endpoint send eligibility.
+        metadata:
+          type: object
+        snapshot_count:
+          type: integer
+          minimum: 0
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    SourceCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [title, category, provider, raw_text]
+      properties:
+        title:
+          type: string
+        category:
+          $ref: '#/components/schemas/SourceCategory'
+        provider:
+          type: string
+        source_url:
+          type: [string, 'null']
+          description: |
+            Optional http(s) URL only. Non-http schemes (javascript:, data:, file:, ftp:, foo:, mailto:, etc.)
+            and unparseable URLs return 400 validation_error with details[].code=invalid_url and write nothing.
+            Sanitized before any persistence/response: userinfo removed, fragment removed, and query parameters are
+            retained only by a conservative positive allowlist: raw name must match ^[A-Za-z][A-Za-z0-9_-]{0,31}$
+            and raw value must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$, and neither may be credential/token-like
+            (sensitive pattern /(key|token|sig|secret|passw|pwd|auth|session|sess|sid|cookie|code|jwt|bearer|credential|access)/i,
+            Bearer, sk-/JWT/long hex token patterns). Any raw %, ;, = in value, colon, /, backslash, +, whitespace,
+            quote/control, over-length string, encoded or double-encoded name/value (%74oken/%2574oken/%6f%6b),
+            duplicate sensitive name or sensitive value drops the entire parameter (never partially retained); safe
+            params ok=1, x=1, safe_ok=1 (and safe duplicates ok=1&ok=2) are preserved. Sanitized value is frozen into
+            captured_source; POST/GET/list/snapshot responses never contain secrets.
+        source_reference:
+          type: [string, 'null']
+          description: |
+            Optional reference string. Whole/non-URL references: plain references are retained only by a
+            conservative positive character allowlist (Unicode letters/numbers/marks, whitespace,
+            . _ - § : / # ( ) [ ], plus R1 common Traditional-Chinese fullwidth punctuation ONLY for plain
+            source_reference text: ，。、：；「」『』《》〈〉（）！？—…・; never added to URL query allowlist) and
+            only when free of query/Bearer/token/sk-like/www domain patterns. R1-B1: NFKC/decoded variants are used
+            only for safety decisions (original accepted string is stored unchanged); fullwidth ？ remains valid
+            plain-reference punctuation, while fullwidth meta ＝＆％＜＞ are rejected. Reject normalized dangerous
+            schemes (javascript:/data:/file:/ftp:/vbscript: including fullwidth colon or fullwidth ASCII letters
+            javascript：alert(1), javascript:alert(1), data：text/html, file：///etc/passwd, vbscript：x,
+            ｊａｖａｓｃｒｉｐｔ:alert(1)) and uncleaned scheme-with-slashes URLs (https：//evil.example/p？x,
+            https：//evil.example/p, ｈｔｔｐｓ：//evil.example/p, see https：//...). Do NOT apply a generic
+            scheme-prefix bar to ordinary/Chinese labels: accepted examples are 《原神》官方角色頁 §3, 第3集，官方網站,
+            「角色設定集」p.12, 作者：某某, 角色設定（初版）, 《原神》：角色設定；「初版」！？—…・（測試）, Note: §3,
+            Note：§3, MOSS：官方, 角色？設定, 筆記 §3 / 2026. Rejected examples: token=abc, token＝abc, sk-proj-abc123,
+            Bearer eyJ..., www.h.com/?token=x, 角色＆設定, 角色％20設定, 角色＜設定＞, 角色＝設定, 角色＞設定,
+            ASCII = ? & % < >, ok=1/x=1, a=1;ok=2, query/encoding/backslash/markup chars. References containing
+            credential patterns or dangerous schemes return 400 validation_error details[].code=invalid_url. URL-like
+            ASCII http(s) values and embedded ASCII http(s) URLs are sanitized with source_url rules (embedded match
+            stops at fullwidth punctuation so trailing text such as ，後續《說明》 is preserved); embedded unparseable
+            or non-http(s) URLs are rejected 400 invalid_url. Sanitized/frozen in captured_source.
+        authorization_confirmed_by_boyi:
+          type: boolean
+          default: false
+          description: Personal confirmation flag. Combining true with third_party_auto_fetched=true returns 422 authorization_inheritance_forbidden and writes nothing (never silently downgraded).
+        third_party_auto_fetched:
+          type: boolean
+          default: false
+          description: Third-party auto-fetched material never inherits personal confirmation; boyi_authorization_effective is always false and self_confirmed maps to false. New writes must use false/omitted for authorization_confirmed_by_boyi (true returns 422 authorization_inheritance_forbidden).
+        redistribution_authorization_evidence:
+          type: [string, 'null']
+          description: Deprecated legacy field; non-null string new writes are rejected 400 (legacy_field_not_writable). Only null accepted as no evidence; use canonical redistribution_evidence.
+        redistribution_evidence:
+          oneOf:
+            - $ref: '#/components/schemas/RedistributionEvidence'
+            - type: 'null'
+          description: Canonical C-aligned evidence object; null/omitted stored as JSONB {} (not_evaluated). Unknown keys/missing fields/wrong types return 400 and write nothing. Independent from authorization_confirmed_by_boyi and endpoint eligibility.
+        metadata:
+          type: object
+        raw_text:
+          type: string
+          description: Exact original text stored byte-for-byte in the first immutable snapshot.
+    SourceSnapshot:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - source_id
+        - snapshot_number
+        - raw_text
+        - content_sha256
+        - byte_length
+        - captured_source
+        - created_at
+      properties:
+        id:
+          type: string
+          format: uuid
+        source_id:
+          type: string
+          format: uuid
+        snapshot_number:
+          type: integer
+          minimum: 1
+        raw_text:
+          type: string
+        content_sha256:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+        byte_length:
+          type: integer
+          minimum: 0
+          description: UTF-8 byte length computed as PostgreSQL octet_length(raw_content); no separate column.
+        captured_source:
+          $ref: '#/components/schemas/CapturedSource'
+          description: Frozen source values. After approved 0006 new snapshots must persist a complete non-NULL object at capture time; legacy NULL returns 409 unmappable_value and is never reconstructed from mutable sources.
+        created_at:
+          type: string
+          format: date-time
+    SourceSnapshotCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [raw_text]
+      properties:
+        raw_text:
+          type: string
+    SourceCreateResponse:
+      type: object
+      additionalProperties: false
+      required: [source, snapshot]
+      properties:
+        source:
+          $ref: '#/components/schemas/Source'
+        snapshot:
+          $ref: '#/components/schemas/SourceSnapshot'
+    SourceListResponse:
+      type: object
+      additionalProperties: false
+      required: [items, total, limit, offset]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Source'
+        total:
+          type: integer
+        limit:
+          type: integer
+        offset:
+          type: integer
+    SourceSnapshotListResponse:
+      type: object
+      additionalProperties: false
+      required: [items, total, limit, offset]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/SourceSnapshot'
+        total:
+          type: integer
+        limit:
+          type: integer
+        offset:
+          type: integer
+    CostumeVersion:
+      type: object
+      additionalProperties: false
+      required: [id, costume_id, costume_name, version_number, label, description, created_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        costume_id:
+          type: string
+          format: uuid
+        costume_name:
+          type: string
+        version_number:
+          type: integer
+          minimum: 1
+        label:
+          type: [string, 'null']
+        description:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+    CostumeVersionCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [description]
+      properties:
+        label:
+          type: [string, 'null']
+        description:
+          type: string
+    CostumeCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [name, description]
+      properties:
+        name:
+          type: string
+        character_id:
+          type: [string, 'null']
+          format: uuid
+          description: Optional association stored in character_costumes. Associated costumes are only selectable by that character; 0 links means global, removing the last link makes the costume global, and adding the first link to a global costume referenced by other characters is rejected by the guard.
+        label:
+          type: [string, 'null']
+        description:
+          type: string
+    Costume:
+      type: object
+      additionalProperties: false
+      required: [id, name, character_id, latest_version, versions, created_at, updated_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        name:
+          type: string
+        character_id:
+          type: [string, 'null']
+          format: uuid
+        latest_version:
+          $ref: '#/components/schemas/CostumeVersion'
+        versions:
+          type: array
+          items:
+            $ref: '#/components/schemas/CostumeVersion'
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    CostumeListResponse:
+      type: object
+      additionalProperties: false
+      required: [items, total, limit, offset]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Costume'
+        total:
+          type: integer
+        limit:
+          type: integer
+        offset:
+          type: integer
+    CostumeVersionListResponse:
+      type: object
+      additionalProperties: false
+      required: [items, total, limit, offset]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/CostumeVersion'
+        total:
+          type: integer
+        limit:
+          type: integer
+        offset:
+          type: integer
+    AnalysisSubmissionItemRequest:
+      type: object
+      additionalProperties: false
+      required: [source_id, snapshot_id]
+      properties:
+        item_id:
+          type: string
+          description: Optional caller correlation id; server-generated UUID when omitted; must be unique in the request.
+        source_id:
+          type: string
+          format: uuid
+        snapshot_id:
+          type: string
+          format: uuid
+    AnalysisSubmissionRequest:
+      type: object
+      additionalProperties: false
+      required: [endpoint_kind, endpoint_label, items]
+      properties:
+        endpoint_kind:
+          type: string
+          enum: [local, cloud]
+        endpoint_label:
+          type: string
+          minLength: 1
+          maxLength: 500
+        items:
+          type: array
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/AnalysisSubmissionItemRequest'
+    AnalysisSubmissionEligibility:
+      type: object
+      additionalProperties: false
+      required:
+        - selected_local_endpoint_send_eligible
+        - selected_cloud_endpoint_send_eligible
+        - redistribution_status
+      properties:
+        selected_local_endpoint_send_eligible:
+          type: boolean
+        selected_cloud_endpoint_send_eligible:
+          type: boolean
+        redistribution_status:
+          $ref: '#/components/schemas/RedistributionStatus'
+    AnalysisSubmissionResult:
+      type: object
+      additionalProperties: false
+      required:
+        - item_id
+        - source_id
+        - snapshot_id
+        - status
+        - endpoint_call_attempted
+        - eligibility
+        - error
+      properties:
+        item_id:
+          type: string
+        source_id:
+          type: string
+          format: uuid
+        snapshot_id:
+          type: string
+          format: uuid
+        status:
+          type: string
+          enum: [sent, blocked, failed]
+        endpoint_call_attempted:
+          type: boolean
+        eligibility:
+          $ref: '#/components/schemas/AnalysisSubmissionEligibility'
+        error:
+          type: [string, 'null']
+    AnalysisSubmissionResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - submission_id
+        - endpoint_kind
+        - sent_count
+        - blocked_count
+        - failed_count
+        - results
+      properties:
+        submission_id:
+          type: string
+          format: uuid
+        endpoint_kind:
+          type: string
+          enum: [local, cloud]
+        sent_count:
+          type: integer
+          minimum: 0
+        blocked_count:
+          type: integer
+          minimum: 0
+        failed_count:
+          type: integer
+          minimum: 0
+        results:
+          type: array
+          items:
+            $ref: '#/components/schemas/AnalysisSubmissionResult'
+    SceneCreateRequest:
+      type: object
+      additionalProperties: false
+      properties:
+        title:
+          type: string
+          default: ''
+    Scene:
+      type: object
+      additionalProperties: false
+      required: [id, title, instance_count, created_at, updated_at]
+      properties:
+        id:
+          type: string
+          format: uuid
+        title:
+          type: string
+        instance_count:
+          type: integer
+          minimum: 0
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    SceneListResponse:
+      type: object
+      additionalProperties: false
+      required: [items, total, limit, offset]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Scene'
+        total:
+          type: integer
+        limit:
+          type: integer
+        offset:
+          type: integer
+    SceneInstanceCreateRequest:
+      type: object
+      additionalProperties: false
+      required: [character_id]
+      properties:
+        character_id:
+          type: string
+          format: uuid
+        appearance_variant_id:
+          type: [string, 'null']
+          format: uuid
+          description: Omit or null to use the character default appearance variant v1.
+        costume_version_id:
+          type: [string, 'null']
+          format: uuid
+          description: Omit to use the character default costume version; explicit null sets no costume.
+        action:
+          type: string
+          default: ''
+        position:
+          type: string
+          default: ''
+        panel:
+          type: string
+          default: ''
+    SceneInstanceUpdateRequest:
+      type: object
+      additionalProperties: false
+      description: At least one property is required. Only appearance_variant_id, costume_version_id, action, position and panel are mutable; id, scene_id, character_id, created_at and fixed appearance/character fields are rejected with 400 immutable_field (updated_at is managed by service/trigger).
+      minProperties: 1
+      properties:
+        appearance_variant_id:
+          type: [string, 'null']
+          format: uuid
+          description: Select another immutable variant of this character; null resets to the default variant v1.
+        costume_version_id:
+          type: [string, 'null']
+          format: uuid
+          description: Select another immutable costume version; null clears the costume.
+        action:
+          type: string
+        position:
+          type: string
+        panel:
+          type: string
+    SceneInstance:
+      type: object
+      additionalProperties: false
+      required:
+        - id
+        - scene_id
+        - character_id
+        - character_name
+        - appearance_variant_id
+        - appearance_variant
+        - costume_version_id
+        - costume_version
+        - action
+        - position
+        - panel
+        - created_at
+        - updated_at
+      properties:
+        id:
+          type: string
+          format: uuid
+        scene_id:
+          type: string
+          format: uuid
+        character_id:
+          type: string
+          format: uuid
+        character_name:
+          type: string
+        appearance_variant_id:
+          type: string
+          format: uuid
+        appearance_variant:
+          description: Read-only resolved appearance variant including fixed_appearance. Instances cannot rewrite it.
+          allOf:
+            - $ref: '#/components/schemas/AppearanceVariant'
+        costume_version_id:
+          type: [string, 'null']
+          format: uuid
+        costume_version:
+          oneOf:
+            - $ref: '#/components/schemas/CostumeVersion'
+            - type: 'null'
+        action:
+          type: string
+        position:
+          type: string
+        panel:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    SceneInstanceListResponse:
+      type: object
+      additionalProperties: false
+      required: [items, total, limit, offset]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/SceneInstance'
+        total:
+          type: integer
+        limit:
+          type: integer
+        offset:
+          type: integer

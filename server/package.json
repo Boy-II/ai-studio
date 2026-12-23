@@ -1,0 +1,26 @@
+{
+  "name": "ai-studio-p0-core-server",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "AI Studio P0 core backend: source preservation, characters, appearance variants, versioned costumes, and isolated scene instances.",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "node src/main.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "node test/verify-0006.ts && node test/run-tests.ts",
+    "test:sql": "node test/verify-0006.ts",
+    "test:api": "node test/run-tests.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/pg": "^8.23.1",
+    "typescript": "^5.9.0",
+    "yaml": "^2.8.0"
+  },
+  "dependencies": {
+    "pg": "^8.23.1"
+  }
+}
