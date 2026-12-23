@@ -43,7 +43,7 @@ describe('least-privilege database roles and startup guard (G blocker 5)', () =>
     assert.equal(identity.rows[0]?.owns_public_relations, false);
     assert.equal(
       PG_SCHEMA_CONTRACT,
-      'p0/data cb03ef6 eight migrations 0000-0007 (public schema)'
+      'p0/data 58645f1 nine migrations 0000-0008 (public schema)'
     );
     await assert.doesNotReject(assertLeastPrivilegeDatabaseRole(server.api.pool));
     console.log(
@@ -146,6 +146,7 @@ describe('least-privilege database roles and startup guard (G blocker 5)', () =>
         has_function_privilege('ai_studio_app', 'public.ais_add_character_version(uuid,text,text,text,uuid)', 'EXECUTE') AS app_add_character_version,
         has_function_privilege('ai_studio_app', 'public.ais_approve_model_rule_version(uuid,text,text)', 'EXECUTE') AS app_approve,
         has_function_privilege('ai_studio_app', 'public.ais_reject_layout_template_version(uuid,text,text)', 'EXECUTE') AS app_reject,
+        has_function_privilege('ai_studio_app', 'public.ais_rollback_vocabulary_batch(uuid,text,text)', 'EXECUTE') AS app_rollback,
         has_function_privilege('ai_studio_approver', 'public.ais_approve_model_rule_version(uuid,text,text)', 'EXECUTE') AS approver_approve,
         has_function_privilege('ai_studio_approver', 'public.ais_reject_layout_template_version(uuid,text,text)', 'EXECUTE') AS approver_reject,
         has_function_privilege('ai_studio_approver', 'public.ais_rollback_vocabulary_batch(uuid,text,text)', 'EXECUTE') AS approver_rollback
@@ -160,13 +161,13 @@ describe('least-privilege database roles and startup guard (G blocker 5)', () =>
       app_vocab_update: false,
       approver_rules_select: true,
       approver_vocab_select: true,
-      approver_vocab_update: true,
+      approver_vocab_update: false,
       approver_vocab_delete: false,
       approver_vocab_entries_select: true,
-      approver_vocab_entries_update: true,
+      approver_vocab_entries_update: false,
       approver_vocab_entries_delete: false,
       approver_vocab_events_select: true,
-      approver_vocab_events_insert: true,
+      approver_vocab_events_insert: false,
       approver_search_select: false,
       approver_search_insert: false,
       approver_sources_select: false,
@@ -174,6 +175,7 @@ describe('least-privilege database roles and startup guard (G blocker 5)', () =>
       app_add_character_version: true,
       app_approve: false,
       app_reject: false,
+      app_rollback: false,
       approver_approve: true,
       approver_reject: true,
       approver_rollback: true

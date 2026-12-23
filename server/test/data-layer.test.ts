@@ -3,21 +3,21 @@ import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { createTestDatabase, runPsql } from './helpers.ts';
 
-describe('A-group data layer p0/data cb03ef6 AC04-AC06 verification', () => {
-  it('applies the formal p0-data 0000-0007 migrations and fixtures on an isolated database and passes AC04, AC05, AC06 SQL suites', async () => {
+describe('A-group data layer p0/data 58645f1 AC04-AC06 verification', () => {
+  it('applies the formal p0-data 0000-0008 migrations and fixtures on an isolated database and passes AC04, AC05, AC06 SQL suites', async () => {
     const db = await createTestDatabase();
     const dbDir = process.env.AI_STUDIO_TEST_P0_DATA_DB_DIR;
     const commit = process.env.AI_STUDIO_TEST_P0_DATA_COMMIT;
     const expected0006Sha = process.env.AI_STUDIO_TEST_0006_UP_SHA256;
     assert.ok(dbDir, 'AI_STUDIO_TEST_P0_DATA_DB_DIR must be set by test/run-tests.ts');
-    assert.equal(commit, 'cb03ef69b9df67a63335a751749ca584379cfae1');
+    assert.equal(commit, '58645f158452b5d3a50556f371a272799cfdce85');
     assert.equal(expected0006Sha, '45ff32c703735bafacabac047e8edd3a7594d2faddb651b278ccfb2fde7ffc9f');
 
     const migrations = runPsql(db.adminConninfo, [
       '-Atc',
       'SELECT count(*) FROM schema_migrations'
     ]);
-    assert.equal(Number(migrations.stdout.trim()), 8);
+    assert.equal(Number(migrations.stdout.trim()), 9);
     const row0006 = runPsql(db.adminConninfo, [
       '-Atc',
       "SELECT checksum FROM schema_migrations WHERE migration = '0006_scenes_instances'"
@@ -28,6 +28,11 @@ describe('A-group data layer p0/data cb03ef6 AC04-AC06 verification', () => {
       "SELECT checksum FROM schema_migrations WHERE migration = '0007_approval_integrity'"
     ]);
     assert.equal(row0007.stdout.trim(), 'a4c351c904c990f68a07780e7810bc845f9bd53fa0c8d8dd23b9a98b7c335fe8');
+    const row0008 = runPsql(db.adminConninfo, [
+      '-Atc',
+      "SELECT checksum FROM schema_migrations WHERE migration = '0008_vocabulary_rollback_security'"
+    ]);
+    assert.equal(row0008.stdout.trim(), 'e56a4c12a244b829aa2a7212c48dac2141bbbac0cbde87a1c371bf23d967e163');
     const objects = runPsql(db.adminConninfo, [
       '-Atc',
       "SELECT to_regclass('public.scenes')::text || ',' || to_regclass('public.scene_instances')::text || ',' || (to_regclass('public.model_rule_versions') IS NOT NULL)::text"
@@ -38,6 +43,13 @@ describe('A-group data layer p0/data cb03ef6 AC04-AC06 verification', () => {
       "SELECT count(*) FROM pg_trigger WHERE tgname IN ('trg_model_rule_versions_forbid_delete','trg_model_rules_forbid_delete','trg_layout_template_versions_forbid_delete','trg_layout_templates_forbid_delete','trg_rule_approval_events_guard_insert')"
     ]);
     assert.equal(Number(integrityTriggers.stdout.trim()), 5);
+    const rollbackFunction = runPsql(db.adminConninfo, [
+      '-Atc',
+      `SELECT p.prosecdef::text || '|' || coalesce(array_to_string(p.proconfig, ','), '') || '|' || has_function_privilege('ai_studio_app', p.oid, 'EXECUTE')::text
+       FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+       WHERE n.nspname = 'public' AND p.proname = 'ais_rollback_vocabulary_batch'`
+    ]);
+    assert.equal(rollbackFunction.stdout.trim(), 'true|search_path=public, pg_temp|false');
     // Migrations were applied by ai_studio_owner (not superuser/app).
     const owners = runPsql(db.adminConninfo, [
       '-Atc',
