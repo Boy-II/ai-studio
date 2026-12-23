@@ -43,7 +43,7 @@ describe('least-privilege database roles and startup guard (G blocker 5)', () =>
     assert.equal(identity.rows[0]?.owns_public_relations, false);
     assert.equal(
       PG_SCHEMA_CONTRACT,
-      'p0/data 14cacc0 eight migrations 0000-0007 (public schema)'
+      'p0/data cb03ef6 eight migrations 0000-0007 (public schema)'
     );
     await assert.doesNotReject(assertLeastPrivilegeDatabaseRole(server.api.pool));
     console.log(

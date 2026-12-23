@@ -2,7 +2,7 @@ import { Pool, type PoolClient, type PoolConfig, type QueryResult, type QueryRes
 
 export type Queryable = Pool | PoolClient;
 
-export const PG_SCHEMA_CONTRACT = 'p0/data 14cacc0 eight migrations 0000-0007 (public schema)';
+export const PG_SCHEMA_CONTRACT = 'p0/data cb03ef6 eight migrations 0000-0007 (public schema)';
 
 export function createDatabasePool(config: PoolConfig): Pool {
   return new Pool(config);
@@ -13,7 +13,7 @@ export function requireDatabaseUrl(value: string | undefined): string {
   if (!url) {
     throw new Error(
       'DATABASE_URL is required: this server uses PostgreSQL only (no SQLite fallback). ' +
-        'Point it at a dedicated application database created with p0/data 14cacc0 migrations 0000-0007.'
+        'Point it at a dedicated application database created with p0/data cb03ef6 migrations 0000-0007.'
     );
   }
   return url;

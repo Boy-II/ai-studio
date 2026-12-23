@@ -4,7 +4,7 @@ info:
   version: 0.1.0
   description: |
     AI Studio P0 first-batch core backend contract (local single-user workstation).
-    Persistence is PostgreSQL only, using the formal A-group p0/data commit 14cacc0 eight migrations (0000-0007,
+    Persistence is PostgreSQL only, using the formal A-group p0/data commit cb03ef6 eight migrations (0000-0007,
     including 0006_scenes_instances and 0007_approval_integrity approval/delete integrity; no SQLite).
     Scene/instance endpoints are implemented against 0006; B API exposes no rules/templates approval routes, so
     0007 affects A DB approval/delete protections and SECURITY DEFINER functions/role tests only; all verification
@@ -56,6 +56,10 @@ info:
       Governance routes require independent AI_STUDIO_APPROVER_DATABASE_URL (login member of ai_studio_approver;
       never app fallback) plus server-side operator token->actor identity (Authorization: Bearer token); unset or
       invalid identity/connection fails closed 403 forbidden, and request body actor is never accepted.
+      A provisioning p0-data cb03ef6: ai_studio_owner owns public objects/runs migrations; ai_studio_app has exact
+      14-table SELECT/INSERT plus listed UPDATE/DELETE and ais_add_character_version only (no UPDATE sources, no
+      governance rights); ai_studio_approver (NOLOGIN, never granted to app) holds approval/rollback EXECUTE and
+      minimal vocabulary grants only (search sync trigger runs as owner SECURITY DEFINER). Migrations 0000-0007 unchanged.
 
     Shared conventions:
     - All resource identifiers are server-generated UUID strings.

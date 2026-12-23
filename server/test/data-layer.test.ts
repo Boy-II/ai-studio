@@ -3,14 +3,14 @@ import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { createTestDatabase, runPsql } from './helpers.ts';
 
-describe('A-group data layer p0/data 14cacc0 AC04-AC06 verification', () => {
+describe('A-group data layer p0/data cb03ef6 AC04-AC06 verification', () => {
   it('applies the formal p0-data 0000-0007 migrations and fixtures on an isolated database and passes AC04, AC05, AC06 SQL suites', async () => {
     const db = await createTestDatabase();
     const dbDir = process.env.AI_STUDIO_TEST_P0_DATA_DB_DIR;
     const commit = process.env.AI_STUDIO_TEST_P0_DATA_COMMIT;
     const expected0006Sha = process.env.AI_STUDIO_TEST_0006_UP_SHA256;
     assert.ok(dbDir, 'AI_STUDIO_TEST_P0_DATA_DB_DIR must be set by test/run-tests.ts');
-    assert.equal(commit, '14cacc020b3547fabfc32e947615eb16a2d4991f');
+    assert.equal(commit, 'cb03ef69b9df67a63335a751749ca584379cfae1');
     assert.equal(expected0006Sha, '45ff32c703735bafacabac047e8edd3a7594d2faddb651b278ccfb2fde7ffc9f');
 
     const migrations = runPsql(db.adminConninfo, [

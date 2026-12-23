@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { Client } from 'pg';
 import { resolveProvisioningSql } from './helpers.ts';
 
-const P0_DATA_COMMIT = '14cacc020b3547fabfc32e947615eb16a2d4991f';
+const P0_DATA_COMMIT = 'cb03ef69b9df67a63335a751749ca584379cfae1';
 const EXPECTED_0006_UP_SHA256 = '45ff32c703735bafacabac047e8edd3a7594d2faddb651b278ccfb2fde7ffc9f';
 const EXPECTED_0006_DOWN_SHA256 = 'ea10658b6e06c1553570e21f77b7a74bdd15151947517822ad8689a25a41b2d7';
 const EXPECTED_0007_UP_SHA256 = 'a4c351c904c990f68a07780e7810bc845f9bd53fa0c8d8dd23b9a98b7c335fe8';
@@ -22,6 +22,10 @@ const EXPECTED_MIGRATION_UP_SHA256: Record<string, string> = {
   '0005_traditional_chinese_search': 'ea778792f8e684f5cf679c1cec5e383ad89595e14fad7fc24789430901114430',
   '0006_scenes_instances': EXPECTED_0006_UP_SHA256,
   '0007_approval_integrity': EXPECTED_0007_UP_SHA256
+};
+const PROVISIONING_SHA256: Record<string, string> = {
+  'roles.sql': '40a35268a640a62de7d84341f4ad42e99daa929d7acc5e56f1c3b3724bf84247',
+  'grants.sql': 'e2c1e6f0ef3ce0d54b366e1e21070d4b4015b580d3118b037321358f7a7b69eb'
 };
 const EXPECTED_MIGRATION_DOWN_SHA256: Record<string, string> = {
   '0000_common_functions': '75048b28733559ed4be1ab131d2b1f8360084c928f6d88068fe2e2fcce9253ac',
@@ -464,8 +468,8 @@ async function main(): Promise<void> {
     const up0007Sha = sha256File(up0007Path);
     log(`formal p0-data ${P0_DATA_COMMIT} 0006 up sha256=${upSha}; 0007 up=${up0007Sha}, down=${downSha}`);
     assert.equal(upSha, EXPECTED_0006_UP_SHA256, '0006 up hash differs from approved r2');
-    assert.equal(up0007Sha, EXPECTED_0007_UP_SHA256, '0007 up hash differs from p0-data 14cacc0');
-    assert.equal(downSha, EXPECTED_0007_DOWN_SHA256, '0007 down hash differs from p0-data 14cacc0');
+    assert.equal(up0007Sha, EXPECTED_0007_UP_SHA256, '0007 up hash differs from p0-data cb03ef6');
+    assert.equal(downSha, EXPECTED_0007_DOWN_SHA256, '0007 down hash differs from p0-data cb03ef6');
     for (const [migrationName, expectedHash] of Object.entries(EXPECTED_MIGRATION_UP_SHA256)) {
       const actualUp = sha256File(join(dbDir, 'migrations', `${migrationName}.up.sql`));
       const actualDown = sha256File(join(dbDir, 'migrations', `${migrationName}.down.sql`));
@@ -477,6 +481,16 @@ async function main(): Promise<void> {
       );
     }
     log(`verified SHA-256 for all eight p0-data migrations (0000-0007) up and down`);
+    for (const [provisioningName, expectedHash] of Object.entries(PROVISIONING_SHA256)) {
+      const provisioningPath = join(dbDir, 'provisioning', provisioningName);
+      const actualHash = sha256File(provisioningPath);
+      assert.equal(
+        actualHash,
+        expectedHash,
+        `unexpected p0-data ${P0_DATA_COMMIT} provisioning/${provisioningName} hash`
+      );
+    }
+    log(`verified SHA-256 for formal p0-data ${P0_DATA_COMMIT} provisioning roles.sql/grants.sql`);
 
     // Disposable temp copy of the same p0-data db/ without 0006/0007, used only to create
     // a 0000-0005 baseline DB for the intentionally-failed 0006 DDL transaction test.

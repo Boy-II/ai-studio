@@ -1,12 +1,12 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { resolveProvisioningSql, testRoles } from './helpers.ts';
 
-const P0_DATA_COMMIT = '14cacc020b3547fabfc32e947615eb16a2d4991f';
+const P0_DATA_COMMIT = 'cb03ef69b9df67a63335a751749ca584379cfae1';
 const EXPECTED_MIGRATION_UP_SHA256: Record<string, string> = {
   '0000_common_functions': '094e8d5615f87a77c3fc4247f1b30655d7d2696a0bef7d6eedda724cefd0cb11',
   '0001_sources_and_assets': '69aaca99245e6130f9c1b1a9f76da3ccb033e2ae6806d54b1beb4417ca0bdb4c',
@@ -16,6 +16,10 @@ const EXPECTED_MIGRATION_UP_SHA256: Record<string, string> = {
   '0005_traditional_chinese_search': 'ea778792f8e684f5cf679c1cec5e383ad89595e14fad7fc24789430901114430',
   '0006_scenes_instances': '45ff32c703735bafacabac047e8edd3a7594d2faddb651b278ccfb2fde7ffc9f',
   '0007_approval_integrity': 'a4c351c904c990f68a07780e7810bc845f9bd53fa0c8d8dd23b9a98b7c335fe8'
+};
+const EXPECTED_PROVISIONING_SHA256: Record<string, string> = {
+  'roles.sql': '40a35268a640a62de7d84341f4ad42e99daa929d7acc5e56f1c3b3724bf84247',
+  'grants.sql': 'e2c1e6f0ef3ce0d54b366e1e21070d4b4015b580d3118b037321358f7a7b69eb'
 };
 const EXPECTED_MIGRATION_DOWN_SHA256: Record<string, string> = {
   '0000_common_functions': '75048b28733559ed4be1ab131d2b1f8360084c928f6d88068fe2e2fcce9253ac',
@@ -70,7 +74,7 @@ function main(): void {
   const port = String(56000 + (process.pid % 2000));
   const dbDir = extractP0Data(workRoot);
 
-  // Formal source of truth is the eight-migration data layer at p0-data commit 14cacc0
+  // Formal source of truth is the eight-migration data layer at p0-data commit cb03ef6
   // (0000-0007). Never copy server/migrations-draft or write into p0-data; verify all hashes.
   for (const [name, expectedUp] of Object.entries(EXPECTED_MIGRATION_UP_SHA256)) {
     const actualUp = createHash('sha256')
@@ -82,6 +86,19 @@ function main(): void {
     if (actualUp !== expectedUp || actualDown !== EXPECTED_MIGRATION_DOWN_SHA256[name]) {
       throw new Error(
         `p0-data ${P0_DATA_COMMIT} ${name} SHA-256 mismatch: up=${actualUp}, down=${actualDown}`
+      );
+    }
+  }
+  // Formal provisioning files from the same pinned p0-data commit (never working tree).
+  for (const [name, expected] of Object.entries(EXPECTED_PROVISIONING_SHA256)) {
+    const provisioningPath = join(dbDir, 'provisioning', name);
+    if (!existsSync(provisioningPath)) {
+      throw new Error(`p0-data ${P0_DATA_COMMIT} missing db/provisioning/${name}`);
+    }
+    const actual = createHash('sha256').update(readFileSync(provisioningPath)).digest('hex');
+    if (actual !== expected) {
+      throw new Error(
+        `p0-data ${P0_DATA_COMMIT} db/provisioning/${name} SHA-256 mismatch: actual=${actual}`
       );
     }
   }
