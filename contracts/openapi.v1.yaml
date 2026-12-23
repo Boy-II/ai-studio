@@ -1478,22 +1478,23 @@ components:
             Optional http(s) URL only. Non-http schemes (javascript:, data:, file:, ftp:, foo:, mailto:, etc.)
             and unparseable URLs return 400 validation_error with details[].code=invalid_url and write nothing.
             Sanitized before any persistence/response: userinfo removed, fragment removed, and query parameters are
-            retained only by a conservative positive allowlist: raw name and raw value must both match
-            ^[A-Za-z0-9_.-]+$ within length limits and must not be credential/token-like (sensitive pattern
-            /(key|token|sig|secret|passw|pwd|auth|session|sess|sid|cookie|code|jwt|bearer|credential|access)/i,
-            Bearer, sk-/JWT/long hex token patterns). Any raw %, ;, = in value, /, backslash, +, whitespace, encoded
-            or double-encoded name/value (%74oken/%2574oken/%6f%6b), duplicate sensitive name or sensitive value drops
-            the entire parameter (never partially retained); safe params ok=1, x=1, safe_ok=1 (and safe duplicates
-            ok=1&ok=2) are preserved. Sanitized value is frozen into captured_source; POST/GET/list/snapshot responses
-            never contain secrets.
+            retained only by a conservative positive allowlist: raw name must match ^[A-Za-z][A-Za-z0-9_-]{0,31}$
+            and raw value must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$, and neither may be credential/token-like
+            (sensitive pattern /(key|token|sig|secret|passw|pwd|auth|session|sess|sid|cookie|code|jwt|bearer|credential|access)/i,
+            Bearer, sk-/JWT/long hex token patterns). Any raw %, ;, = in value, colon, /, backslash, +, whitespace,
+            quote/control, over-length string, encoded or double-encoded name/value (%74oken/%2574oken/%6f%6b),
+            duplicate sensitive name or sensitive value drops the entire parameter (never partially retained); safe
+            params ok=1, x=1, safe_ok=1 (and safe duplicates ok=1&ok=2) are preserved. Sanitized value is frozen into
+            captured_source; POST/GET/list/snapshot responses never contain secrets.
         source_reference:
           type: [string, 'null']
           description: |
             Optional reference string. Whole/non-URL references: plain references are retained only by a
-            conservative positive character allowlist (Unicode letters/numbers/marks, whitespace, ._-§:#()/,=) and
-            only when free of query/Bearer/token/sk-like/www domain patterns (e.g. Note: §3, ok=1/x=1 and normal
-            Chinese references pass; token=abc, token%3Dabc, token%253Dabc, Bearer eyJ..., sk-live-..., www.h.com/?token=x,
-            X-Amz-Credential=..., a=1;ok=2, query/encoding/backslash/markup chars are rejected). References containing
+            conservative positive character allowlist (Unicode letters/numbers/marks, whitespace, . _ - § : / # ( ) [ ])
+            and only when free of query/Bearer/token/sk-like/www domain patterns (e.g. Note: §3, 筆記 §3 / 2026 and
+            normal Chinese references pass; token=abc, ok=1/x=1 (contains =), token%3Dabc, token%253Dabc, Bearer eyJ...,
+            sk-live-..., www.h.com/?token=x, X-Amz-Credential=..., a=1;ok=2, query/encoding/backslash/markup chars
+            are rejected). References containing
             credential patterns or dangerous schemes (javascript:/data:/file:/ftp:/foo:/mailto:) return 400
             validation_error details[].code=invalid_url. URL-like http(s) values and embedded http(s) URLs are
             sanitized with source_url rules; embedded unparseable or non-http(s) URLs are rejected 400 invalid_url.

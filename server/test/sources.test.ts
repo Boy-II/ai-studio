@@ -157,7 +157,11 @@ describe('source preservation API', () => {
       '&X-Amz-Credential=amz-cred-1&X-Amz-Signature=amz-sig-1&%74oken=enc-token-1' +
       '&%2574oken=dbl-token-1&a=1%3Btoken%3Dsemi-token-1&token=dup-1&token=dup-2' +
       '&encodedok=%6f%6b&safe_encoded_key%31=1&slash=x/y&backslash=x%5Cy&space=a%20b' +
-      '&safe_ok=1&ok=1&ok=2&x=1#frag-secret-1';
+      '&weird!key=1&colon=a:b&longvalue=' +
+      'a'.repeat(70) +
+      '&' +
+      'k'.repeat(40) +
+      '=1&safe_ok=1&ok=1&ok=2&x=1#frag-secret-1';
     const rawReference =
       'https://u:p@h/ref?%2574oken=dbl-ref-token-1&a=1%3Btoken%3Dsemi-ref-token-1' +
       '&safe_ok=1&ok=1&ok=2&x=1#ref-frag-secret-1';
@@ -195,6 +199,9 @@ describe('source preservation API', () => {
       'dup-2',
       'encodedok',
       'safe_encoded_key',
+      'weird!key',
+      'colon=',
+      'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
       'frag-secret-1',
       'dbl-ref-token-1',
       'semi-ref-token-1',
@@ -261,7 +268,7 @@ describe('source preservation API', () => {
       1
     );
 
-    for (const normalRef of ['Note: §3', 'ok=1/x=1', 'MOSS 官方海報排版說明 §14']) {
+    for (const normalRef of ['Note: §3', 'MOSS 官方海報排版說明 §14', '筆記 §3 / 2026']) {
       const plain = await request(server.baseUrl, 'POST', '/api/v1/sources', {
         title: `N2 正常參考 ${normalRef}`,
         category: 'personal_prompt',
@@ -329,7 +336,8 @@ describe('source preservation API', () => {
       'ref ?foo=bar',
       'ref value%20space',
       'ref <script>',
-      'ref \\slash'
+      'ref \\slash',
+      'ok=1/x=1'
     ];
     for (const [index, value] of badReferences.entries()) {
       const title = `N2 bad-ref-${index}`;

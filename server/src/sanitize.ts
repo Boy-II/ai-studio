@@ -7,10 +7,11 @@ import { invalidField } from './errors.ts';
 const SENSITIVE_QUERY_KEY_PATTERN =
   /(key|token|sig|secret|passw|pwd|auth|session|sess|sid|cookie|code|jwt|bearer|credential|access)/i;
 
-/** Conservative positive allowlist for query parameter names and values. */
-const SAFE_PARAM_TOKEN_PATTERN = /^[A-Za-z0-9_.-]+$/;
+/** Conservative positive allowlists for raw query parameter names and values. */
+const SAFE_PARAM_KEY_PATTERN = /^[A-Za-z][A-Za-z0-9_-]{0,31}$/;
+const SAFE_PARAM_VALUE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 /** Conservative positive allowlist for non-URL plain source_reference text. */
-const SAFE_PLAIN_REFERENCE_PATTERN = /^[\p{L}\p{N}\p{M}\s._\-§:#()/,=]+$/u;
+const SAFE_PLAIN_REFERENCE_PATTERN = /^[\p{L}\p{N}\p{M}\s._\-§:#()\[\]/]+$/u;
 
 const ALLOWED_URL_PROTOCOLS = new Set(['http:', 'https:']);
 const WHOLE_URI_PATTERN = /^[a-zA-Z][a-zA-Z0-9+.-]*:[^\s]*$/;
@@ -46,16 +47,14 @@ function isSensitiveKeyName(name: string): boolean {
 
 function isSafeParamKey(rawKey: string): boolean {
   if (rawKey.includes('%')) return false;
-  if (!SAFE_PARAM_TOKEN_PATTERN.test(rawKey)) return false;
-  if (rawKey.length === 0 || rawKey.length > 128) return false;
+  if (!SAFE_PARAM_KEY_PATTERN.test(rawKey)) return false;
   if (isSensitiveKeyName(rawKey)) return false;
   return true;
 }
 
 function isSafeParamValue(rawValue: string): boolean {
   if (rawValue.includes('%')) return false;
-  if (!SAFE_PARAM_TOKEN_PATTERN.test(rawValue)) return false;
-  if (rawValue.length === 0 || rawValue.length > 512) return false;
+  if (!SAFE_PARAM_VALUE_PATTERN.test(rawValue)) return false;
   if (SENSITIVE_QUERY_KEY_PATTERN.test(rawValue)) return false;
   if (BEARER_PATTERN.test(rawValue)) return false;
   if (TOKEN_LIKE_PATTERN.test(rawValue)) return false;
@@ -103,9 +102,11 @@ function assertAllowedHttpUrl(url: URL, field: string): void {
 
 /**
  * Positive-allowlist query sanitizer (silver-wolf N2 conservative strategy):
- * only raw `name=value` pairs where BOTH raw name and raw value match
- * /^[A-Za-z0-9_.-]+$/ and are not credential-like are kept. Any encoded
- * (`%`), semicolon, query-like, unknown or token-like param is dropped whole
+ * only raw `name=value` pairs where raw name matches
+ * /^[A-Za-z][A-Za-z0-9_-]{0,31}$/ and raw value matches
+ * /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/ and neither is credential/token-like are
+ * kept. Any encoded (`%`), semicolon, equals/colon/slash/backslash/whitespace/
+ * quote/control, over-length, unknown weird or token-like param is dropped whole
  * (never partially retained). Safe params such as ok=1, x=1, safe_ok=1 survive.
  */
 function sanitizeQueryParams(parsed: URL): void {
@@ -162,9 +163,10 @@ export function sanitizeUrl(raw: string, field: string): string {
  * - Embedded http(s) URLs are sanitized with source_url rules; embedded
  *   unparseable/non-http(s) URLs or credential residue -> 400 invalid_url.
  * - Plain non-URL references are retained only if they pass a conservative
- *   positive character allowlist and contain no Bearer/token/sk-like credential
- *   pattern, sensitive assignment (token=, www.h.com/?token=x), or dangerous
- *   scheme; otherwise 400 invalid_url.
+ *   positive character allowlist (Unicode letters/numbers/marks, whitespace,
+ *   . _ - § : / # ( ) [ ], no '=', '?', '&', ';', '%', control, quotes...) and
+ *   contain no Bearer/token/sk-like credential pattern, sensitive assignment
+ *   (token=, www.h.com/?token=x), or dangerous scheme; otherwise 400 invalid_url.
  */
 export function sanitizeSourceReference(raw: string, field = 'source_reference'): string {
   const trimmed = raw.trim();
