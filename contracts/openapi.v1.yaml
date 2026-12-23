@@ -4,9 +4,11 @@ info:
   version: 0.1.0
   description: |
     AI Studio P0 first-batch core backend contract (local single-user workstation).
-    Persistence is PostgreSQL only, using the formal A-group p0/data commit 79d4629 seven migrations (0000-0006,
-    including formally included 0006_scenes_instances; no SQLite). Scene/instance endpoints are implemented
-    against the p0-data 0006 scenes/scene_instances schema; all verification uses isolated disposable clusters only.
+    Persistence is PostgreSQL only, using the formal A-group p0/data commit 14cacc0 eight migrations (0000-0007,
+    including 0006_scenes_instances and 0007_approval_integrity approval/delete integrity; no SQLite).
+    Scene/instance endpoints are implemented against 0006; B API exposes no rules/templates approval routes, so
+    0007 affects A DB approval/delete protections and SECURITY DEFINER functions/role tests only; all verification
+    uses isolated disposable PG 17.11 clusters without pgvector only.
     New source snapshots must persist a complete non-NULL frozen captured_source object (including computed
     fields at capture time, never reconstructed from mutable sources); API rejects incomplete/unknown captured_source
     input fields and legacy NULL rows return 409 unmappable_value. byte_length remains octet_length(raw_content)

@@ -5,9 +5,27 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const P0_DATA_COMMIT = '79d462910d7efe97afa7fd09f02b6e1717ea07bf';
-const EXPECTED_0006_UP_SHA256 = '45ff32c703735bafacabac047e8edd3a7594d2faddb651b278ccfb2fde7ffc9f';
-const EXPECTED_0006_DOWN_SHA256 = 'ea10658b6e06c1553570e21f77b7a74bdd15151947517822ad8689a25a41b2d7';
+const P0_DATA_COMMIT = '14cacc020b3547fabfc32e947615eb16a2d4991f';
+const EXPECTED_MIGRATION_UP_SHA256: Record<string, string> = {
+  '0000_common_functions': '094e8d5615f87a77c3fc4247f1b30655d7d2696a0bef7d6eedda724cefd0cb11',
+  '0001_sources_and_assets': '69aaca99245e6130f9c1b1a9f76da3ccb033e2ae6806d54b1beb4417ca0bdb4c',
+  '0002_vocabulary_and_rules': '929d39c00045a07be3ed165159d1c271919690b9a5f6d382df004f0e2335c629',
+  '0003_characters_and_costumes': '6cb32948f4e73c214c245323b2f841d51ee65b8f0823aa2001ade90c65870f25',
+  '0004_recipe_snapshots': 'e09d0d4de9fe59b392e56407c22751aaef5be6937f1251716574da25eec84487',
+  '0005_traditional_chinese_search': 'ea778792f8e684f5cf679c1cec5e383ad89595e14fad7fc24789430901114430',
+  '0006_scenes_instances': '45ff32c703735bafacabac047e8edd3a7594d2faddb651b278ccfb2fde7ffc9f',
+  '0007_approval_integrity': 'a4c351c904c990f68a07780e7810bc845f9bd53fa0c8d8dd23b9a98b7c335fe8'
+};
+const EXPECTED_MIGRATION_DOWN_SHA256: Record<string, string> = {
+  '0000_common_functions': '75048b28733559ed4be1ab131d2b1f8360084c928f6d88068fe2e2fcce9253ac',
+  '0001_sources_and_assets': '0bba97118c5d3d75173648e60c0574c7bc57c31c5a6051f55ab163489753bff6',
+  '0002_vocabulary_and_rules': 'd88432f61480ed5323df88fb677d06a484d653396f7151785adc459bc037e7c9',
+  '0003_characters_and_costumes': '3981fdc27549ebd5c81c486b55b812254b0699fbd4ddd583c8c0bf169d911778',
+  '0004_recipe_snapshots': '22d5b470b6357d836e79730bf41dc7c33efa428494e8251ee37925f7b4712ea8',
+  '0005_traditional_chinese_search': '9334bdc031b267a8a853704dfb1cb30fb5f24f5e36c15d32aeb54dfdef80c318',
+  '0006_scenes_instances': 'ea10658b6e06c1553570e21f77b7a74bdd15151947517822ad8689a25a41b2d7',
+  '0007_approval_integrity': '60301caf4ace5d07fd7c885d56d3a64c8f29430bf1559b3c1f342a2017253906'
+};
 
 const testDir = dirname(fileURLToPath(import.meta.url));
 const serverDir = resolve(testDir, '..');
@@ -51,18 +69,22 @@ function main(): void {
   const port = String(56000 + (process.pid % 2000));
   const dbDir = extractP0Data(workRoot);
 
-  // Formal source of truth is the seven-migration data layer at p0-data commit 79d4629.
-  // Never copy server/migrations-draft or write into p0-data; verify the extracted hashes.
-  const p0Up = join(dbDir, 'migrations', '0006_scenes_instances.up.sql');
-  const p0Down = join(dbDir, 'migrations', '0006_scenes_instances.down.sql');
-  const p0UpSha = createHash('sha256').update(readFileSync(p0Up)).digest('hex');
-  const p0DownSha = createHash('sha256').update(readFileSync(p0Down)).digest('hex');
-  if (p0UpSha !== EXPECTED_0006_UP_SHA256 || p0DownSha !== EXPECTED_0006_DOWN_SHA256) {
-    throw new Error(
-      `p0-data ${P0_DATA_COMMIT} 0006 SHA-256 mismatch: up=${p0UpSha}, down=${p0DownSha}; ` +
-        'expected the approved r2 hashes.'
-    );
+  // Formal source of truth is the eight-migration data layer at p0-data commit 14cacc0
+  // (0000-0007). Never copy server/migrations-draft or write into p0-data; verify all hashes.
+  for (const [name, expectedUp] of Object.entries(EXPECTED_MIGRATION_UP_SHA256)) {
+    const actualUp = createHash('sha256')
+      .update(readFileSync(join(dbDir, 'migrations', `${name}.up.sql`)))
+      .digest('hex');
+    const actualDown = createHash('sha256')
+      .update(readFileSync(join(dbDir, 'migrations', `${name}.down.sql`)))
+      .digest('hex');
+    if (actualUp !== expectedUp || actualDown !== EXPECTED_MIGRATION_DOWN_SHA256[name]) {
+      throw new Error(
+        `p0-data ${P0_DATA_COMMIT} ${name} SHA-256 mismatch: up=${actualUp}, down=${actualDown}`
+      );
+    }
   }
+  const p0UpSha = EXPECTED_MIGRATION_UP_SHA256['0006_scenes_instances'] as string;
 
   let started = false;
   let exitCode = 1;

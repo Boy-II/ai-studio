@@ -7,9 +7,11 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Client } from 'pg';
 
-const P0_DATA_COMMIT = '79d462910d7efe97afa7fd09f02b6e1717ea07bf';
+const P0_DATA_COMMIT = '14cacc020b3547fabfc32e947615eb16a2d4991f';
 const EXPECTED_0006_UP_SHA256 = '45ff32c703735bafacabac047e8edd3a7594d2faddb651b278ccfb2fde7ffc9f';
 const EXPECTED_0006_DOWN_SHA256 = 'ea10658b6e06c1553570e21f77b7a74bdd15151947517822ad8689a25a41b2d7';
+const EXPECTED_0007_UP_SHA256 = 'a4c351c904c990f68a07780e7810bc845f9bd53fa0c8d8dd23b9a98b7c335fe8';
+const EXPECTED_0007_DOWN_SHA256 = '60301caf4ace5d07fd7c885d56d3a64c8f29430bf1559b3c1f342a2017253906';
 const EXPECTED_MIGRATION_UP_SHA256: Record<string, string> = {
   '0000_common_functions': '094e8d5615f87a77c3fc4247f1b30655d7d2696a0bef7d6eedda724cefd0cb11',
   '0001_sources_and_assets': '69aaca99245e6130f9c1b1a9f76da3ccb033e2ae6806d54b1beb4417ca0bdb4c',
@@ -17,7 +19,18 @@ const EXPECTED_MIGRATION_UP_SHA256: Record<string, string> = {
   '0003_characters_and_costumes': '6cb32948f4e73c214c245323b2f841d51ee65b8f0823aa2001ade90c65870f25',
   '0004_recipe_snapshots': 'e09d0d4de9fe59b392e56407c22751aaef5be6937f1251716574da25eec84487',
   '0005_traditional_chinese_search': 'ea778792f8e684f5cf679c1cec5e383ad89595e14fad7fc24789430901114430',
-  '0006_scenes_instances': EXPECTED_0006_UP_SHA256
+  '0006_scenes_instances': EXPECTED_0006_UP_SHA256,
+  '0007_approval_integrity': EXPECTED_0007_UP_SHA256
+};
+const EXPECTED_MIGRATION_DOWN_SHA256: Record<string, string> = {
+  '0000_common_functions': '75048b28733559ed4be1ab131d2b1f8360084c928f6d88068fe2e2fcce9253ac',
+  '0001_sources_and_assets': '0bba97118c5d3d75173648e60c0574c7bc57c31c5a6051f55ab163489753bff6',
+  '0002_vocabulary_and_rules': 'd88432f61480ed5323df88fb677d06a484d653396f7151785adc459bc037e7c9',
+  '0003_characters_and_costumes': '3981fdc27549ebd5c81c486b55b812254b0699fbd4ddd583c8c0bf169d911778',
+  '0004_recipe_snapshots': '22d5b470b6357d836e79730bf41dc7c33efa428494e8251ee37925f7b4712ea8',
+  '0005_traditional_chinese_search': '9334bdc031b267a8a853704dfb1cb30fb5f24f5e36c15d32aeb54dfdef80c318',
+  '0006_scenes_instances': EXPECTED_0006_DOWN_SHA256,
+  '0007_approval_integrity': EXPECTED_0007_DOWN_SHA256
 };
 
 const testDir = dirname(fileURLToPath(import.meta.url));
@@ -245,6 +258,62 @@ function assert0006Absent(snapshot: Record<string, unknown>): void {
   assert.deepEqual(snapshot.functions, []);
 }
 
+async function schema0007Snapshot(client: Client): Promise<Record<string, unknown>> {
+  const triggers = await client.query<{ trigger_name: string }>(
+    `SELECT t.tgname AS trigger_name
+     FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+     WHERE n.nspname = 'public' AND NOT t.tgisinternal
+       AND t.tgname IN (
+         'trg_model_rule_versions_forbid_delete', 'trg_model_rules_forbid_delete',
+         'trg_layout_template_versions_forbid_delete', 'trg_layout_templates_forbid_delete',
+         'trg_rule_approval_events_guard_insert'
+       )
+     ORDER BY t.tgname`
+  );
+  const functions = await client.query<{ proname: string }>(
+    `SELECT p.proname FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+     WHERE n.nspname = 'public' AND p.proname IN (
+       'ais_reject_model_rule_version', 'ais_reject_layout_template_version',
+       'ais_rule_approval_event_guard'
+     ) ORDER BY p.proname`
+  );
+  const securityDefiner = await client.query<{ count: number }>(
+    `SELECT count(*)::int AS count FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+     WHERE n.nspname = 'public'
+       AND p.proname IN (
+         'ais_approve_model_rule_version', 'ais_approve_layout_template_version',
+         'ais_reject_model_rule_version', 'ais_reject_layout_template_version'
+       ) AND p.prosecdef`
+  );
+  return {
+    triggers: triggers.rows.map((row) => row.trigger_name),
+    functions: functions.rows.map((row) => row.proname),
+    security_definer_count: Number(securityDefiner.rows[0]?.count ?? 0)
+  };
+}
+
+function assert0007Present(snapshot: Record<string, unknown>): void {
+  assert.deepEqual(snapshot.triggers, [
+    'trg_layout_template_versions_forbid_delete',
+    'trg_layout_templates_forbid_delete',
+    'trg_model_rule_versions_forbid_delete',
+    'trg_model_rules_forbid_delete',
+    'trg_rule_approval_events_guard_insert'
+  ]);
+  assert.deepEqual(snapshot.functions, [
+    'ais_reject_layout_template_version',
+    'ais_reject_model_rule_version',
+    'ais_rule_approval_event_guard'
+  ]);
+  assert.equal(snapshot.security_definer_count, 4);
+}
+
+function assert0007Absent(snapshot: Record<string, unknown>): void {
+  assert.deepEqual(snapshot.triggers, []);
+  assert.deepEqual(snapshot.functions, []);
+  assert.equal(snapshot.security_definer_count, 0);
+}
+
 function assertFixtureHashesEqual(
   actual: Record<string, string>,
   expected: Record<string, string>,
@@ -382,23 +451,34 @@ async function main(): Promise<void> {
     runOk('tar', ['-x', '-C', extractRoot], { input: archive.stdout });
     const dbDir = join(extractRoot, 'db');
     const up0006Path = join(dbDir, 'migrations', '0006_scenes_instances.up.sql');
-    const down0006Path = join(dbDir, 'migrations', '0006_scenes_instances.down.sql');
+    const down0007Path = join(dbDir, 'migrations', '0007_approval_integrity.down.sql');
+    const up0007Path = join(dbDir, 'migrations', '0007_approval_integrity.up.sql');
     const upSha = sha256File(up0006Path);
-    const downSha = sha256File(down0006Path);
-    log(`formal p0-data ${P0_DATA_COMMIT} 0006 up sha256=${upSha}, down sha256=${downSha}`);
+    const downSha = sha256File(down0007Path);
+    const up0007Sha = sha256File(up0007Path);
+    log(`formal p0-data ${P0_DATA_COMMIT} 0006 up sha256=${upSha}; 0007 up=${up0007Sha}, down=${downSha}`);
     assert.equal(upSha, EXPECTED_0006_UP_SHA256, '0006 up hash differs from approved r2');
-    assert.equal(downSha, EXPECTED_0006_DOWN_SHA256, '0006 down hash differs from approved r2');
+    assert.equal(up0007Sha, EXPECTED_0007_UP_SHA256, '0007 up hash differs from p0-data 14cacc0');
+    assert.equal(downSha, EXPECTED_0007_DOWN_SHA256, '0007 down hash differs from p0-data 14cacc0');
     for (const [migrationName, expectedHash] of Object.entries(EXPECTED_MIGRATION_UP_SHA256)) {
-      const actualHash = sha256File(join(dbDir, 'migrations', `${migrationName}.up.sql`));
-      assert.equal(actualHash, expectedHash, `unexpected p0-data migration hash for ${migrationName}`);
+      const actualUp = sha256File(join(dbDir, 'migrations', `${migrationName}.up.sql`));
+      const actualDown = sha256File(join(dbDir, 'migrations', `${migrationName}.down.sql`));
+      assert.equal(actualUp, expectedHash, `unexpected p0-data up migration hash for ${migrationName}`);
+      assert.equal(
+        actualDown,
+        EXPECTED_MIGRATION_DOWN_SHA256[migrationName],
+        `unexpected p0-data down migration hash for ${migrationName}`
+      );
     }
-    log(`verified SHA-256 for all seven p0-data migrations (0000-0006)`);
+    log(`verified SHA-256 for all eight p0-data migrations (0000-0007) up and down`);
 
-    // Disposable temp copy of the same p0-data db/ without 0006, used only to create
+    // Disposable temp copy of the same p0-data db/ without 0006/0007, used only to create
     // a 0000-0005 baseline DB for the intentionally-failed 0006 DDL transaction test.
     cpSync(dbDir, baselineDir, { recursive: true });
     rmSync(join(baselineDir, 'migrations', '0006_scenes_instances.up.sql'));
     rmSync(join(baselineDir, 'migrations', '0006_scenes_instances.down.sql'));
+    rmSync(join(baselineDir, 'migrations', '0007_approval_integrity.up.sql'));
+    rmSync(join(baselineDir, 'migrations', '0007_approval_integrity.down.sql'));
 
     runOk('initdb', ['-D', pgdata, '-U', 'postgres', '--auth=trust', '--no-locale', '-E', 'UTF8'], { env: baseEnv });
     runOk(
@@ -423,7 +503,7 @@ async function main(): Promise<void> {
     const mainConn = await createDatabase(host, portNumber, user, baselineDbName);
     await assertVectorAbsent(mainConn, 'fresh main DB');
     const formalMigrate = runOk('bash', [join(dbDir, 'scripts', 'migrate.sh'), 'up', mainConn]);
-    log(`formal p0-data 0000-0006 migrate up (psql -1 per migration):\n${formalMigrate.stdout.trim()}`);
+    log(`formal p0-data 0000-0007 migrate up (psql -1 per migration):\n${formalMigrate.stdout.trim()}`);
     const seedLoad = psqlOk(mainConn, ['-f', join(dbDir, 'seeds', 'test_data.sql')]);
     assert.equal(seedLoad.status, 0);
     log(`p0/data ${P0_DATA_COMMIT} fixtures loaded`);
@@ -431,10 +511,13 @@ async function main(): Promise<void> {
     const client = await connect(host, portNumber, user, baselineDbName);
     clients.push(client);
     const rowsAfterUp = await migrationRows(client);
-    assert.equal(rowsAfterUp.length, 7);
+    assert.equal(rowsAfterUp.length, 8);
     const row0006 = rowsAfterUp.find((row) => row.migration === '0006_scenes_instances');
+    const row0007 = rowsAfterUp.find((row) => row.migration === '0007_approval_integrity');
     assert.ok(row0006);
+    assert.ok(row0007);
     assert.equal(row0006.checksum, upSha, 'schema_migrations checksum must equal p0-data 0006 up file sha256');
+    assert.equal(row0007.checksum, up0007Sha, 'schema_migrations checksum must equal p0-data 0007 up file sha256');
     for (const row of rowsAfterUp) {
       assert.equal(
         row.checksum,
@@ -442,17 +525,18 @@ async function main(): Promise<void> {
         `schema_migrations checksum mismatch for ${row.migration}`
       );
     }
-    log(`schema_migrations has all 7 formal migrations; 0006 checksum=${row0006.checksum} matches p0-data file sha256`);
+    log(`schema_migrations has all 8 formal migrations; 0006 checksum=${row0006.checksum}, 0007 checksum=${row0007.checksum}`);
     const statusUp = runOk('bash', [join(dbDir, 'scripts', 'migrate.sh'), 'status', mainConn]);
     log(`migrate status after formal up:\n${statusUp.stdout.trim()}`);
     for (const migrationName of Object.keys(EXPECTED_MIGRATION_UP_SHA256)) {
       assert.match(statusUp.stdout, new RegExp(`${migrationName}\\s+applied`));
     }
     assert0006Present(await schemaObjectSnapshot(client));
+    assert0007Present(await schema0007Snapshot(client));
     const baselineFixtureHashes = await fixtureHashes(client);
-    log(`captured fixture hashes after formal 0000-0006 up + fixtures (23 tables)`);
-    const baseline0000to0005Migrations = rowsAfterUp.filter((row) => row.migration !== '0006_scenes_instances');
-    assert.equal(baseline0000to0005Migrations.length, 6);
+    log(`captured fixture hashes after formal 0000-0007 up + fixtures (23 tables)`);
+    const baseline0000to0006Migrations = rowsAfterUp.filter((row) => row.migration !== '0007_approval_integrity');
+    assert.equal(baseline0000to0006Migrations.length, 7);
     const legacyCounts = await client.query<{ snapshots: number; captured_null: number; defaults: number; source_refs: number }>(
       `SELECT
          (SELECT count(*)::int FROM source_snapshots) AS snapshots,
@@ -469,38 +553,89 @@ async function main(): Promise<void> {
 
     await runAcSuites(dbDir, mainConn, 'first up');
 
-    // Partial rollback: 0006 down transactionally, delete only 0006 migration row.
+    // Partial rollback: 0007 down transactionally, delete only 0007 migration row.
     const downPartial = psqlOk(mainConn, [
       '-1',
       '-f',
-      down0006Path,
+      down0007Path,
       '-c',
-      "DELETE FROM schema_migrations WHERE migration = '0006_scenes_instances';"
+      "DELETE FROM schema_migrations WHERE migration = '0007_approval_integrity';"
     ]);
     assert.equal(downPartial.status, 0);
-    log('formal 0006 down (partial rollback via psql -1) succeeded');
-    assert0006Absent(await schemaObjectSnapshot(client));
-    const assertAbsent = await client.query<{ tables: number; constraint_count: number }>(
-      `SELECT
-         (SELECT count(*)::int FROM information_schema.tables WHERE table_schema='public' AND table_name='character_default_costumes') AS tables,
-         (SELECT count(*)::int FROM pg_constraint WHERE conname='source_snapshots_captured_source_object') AS constraint_count`
-    );
-    assert.equal(assertAbsent.rows[0]?.tables, 0);
-    assert.equal(assertAbsent.rows[0]?.constraint_count, 0);
-    const rowsAfterPartialDown = await migrationRows(client);
-    assert.deepEqual(rowsAfterPartialDown, baseline0000to0005Migrations, '0000-0005 migration checksums/rows changed after 0006 down');
-    assertFixtureHashesEqual(await fixtureHashes(client), baselineFixtureHashes, 'after 0006 partial down');
-    const statusPartial = runOk('bash', [join(dbDir, 'scripts', 'migrate.sh'), 'status', mainConn]);
-    assert.match(statusPartial.stdout, /0006_scenes_instances\s+pending/);
-    log(`formal 0006 partial down verified: 0006 objects/columns/triggers/functions gone; 0000-0005 checksums and fixture data unchanged\n${statusPartial.stdout.trim()}`);
-    await assertVectorAbsent(mainConn, 'after 0006 partial down');
-
-    // Re-apply 0006 and run AC again.
-    const upAgain = runOk('bash', [join(dbDir, 'scripts', 'migrate.sh'), 'up', mainConn]);
-    log(`formal 0006 re-apply via migrate.sh: ${upAgain.stdout.trim().split('\n').slice(-1)[0]}`);
-    assert.equal((await migrationRows(client)).length, 7);
+    log('formal 0007 down (partial rollback via psql -1) succeeded');
+    assert0007Absent(await schema0007Snapshot(client));
     assert0006Present(await schemaObjectSnapshot(client));
+    const rowsAfterPartialDown = await migrationRows(client);
+    assert.deepEqual(rowsAfterPartialDown, baseline0000to0006Migrations, '0000-0006 migration checksums/rows changed after 0007 down');
+    assertFixtureHashesEqual(await fixtureHashes(client), baselineFixtureHashes, 'after 0007 partial down');
+    const statusPartial = runOk('bash', [join(dbDir, 'scripts', 'migrate.sh'), 'status', mainConn]);
+    assert.match(statusPartial.stdout, /0007_approval_integrity\s+pending/);
+    log(`formal 0007 partial down verified: 0007 triggers/functions/SECURITY DEFINER gone; 0000-0006 checksums, 0006 objects and fixture data unchanged\n${statusPartial.stdout.trim()}`);
+    await assertVectorAbsent(mainConn, 'after 0007 partial down');
+
+    // Re-apply 0007 and run AC again.
+    const upAgain = runOk('bash', [join(dbDir, 'scripts', 'migrate.sh'), 'up', mainConn]);
+    log(`formal 0007 re-apply via migrate.sh: ${upAgain.stdout.trim().split('\n').slice(-1)[0]}`);
+    assert.equal((await migrationRows(client)).length, 8);
+    assert0007Present(await schema0007Snapshot(client));
     await runAcSuites(dbDir, mainConn, 'second up');
+
+    // Full down of all eight migrations (0007..0000), verify clean baseline.
+    const fullDownBeforeReup = runOk('bash', [join(dbDir, 'scripts', 'migrate.sh'), 'down', mainConn]);
+    log(`full migrate down (0007..0000):\n${fullDownBeforeReup.stdout.trim()}`);
+    const cleanBeforeReup = await client.query<{ tables: number; functions: number; migrations: number }>(
+      `SELECT
+         (SELECT count(*)::int FROM information_schema.tables
+          WHERE table_schema='public' AND table_type='BASE TABLE' AND table_name <> 'schema_migrations') AS tables,
+         (SELECT count(*)::int FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'public') AS functions,
+         (SELECT count(*)::int FROM schema_migrations) AS migrations`
+    );
+    assert.equal(cleanBeforeReup.rows[0]?.tables, 0);
+    assert.equal(cleanBeforeReup.rows[0]?.functions, 0);
+    assert.equal(cleanBeforeReup.rows[0]?.migrations, 0);
+    assert0006Absent(await schemaObjectSnapshot(client));
+    assert0007Absent(await schema0007Snapshot(client));
+    await assertVectorAbsent(mainConn, 'after full down before re-up');
+    log('full down before re-up clean: 0 base tables (excluding schema_migrations), 0 public functions, 0 schema_migrations rows, 0 vector extensions');
+
+    // Full up of all eight migrations (0000..0007) + fixtures again, then verify 0007 behavior impact.
+    const fullUpAgain = runOk('bash', [join(dbDir, 'scripts', 'migrate.sh'), 'up', mainConn]);
+    log(`full migrate up again (0000..0007):\n${fullUpAgain.stdout.trim()}`);
+    const seedAgain = psqlOk(mainConn, ['-f', join(dbDir, 'seeds', 'test_data.sql')]);
+    assert.equal(seedAgain.status, 0);
+    assert.equal((await migrationRows(client)).length, 8);
+    assert0006Present(await schemaObjectSnapshot(client));
+    assert0007Present(await schema0007Snapshot(client));
+    await runAcSuites(dbDir, mainConn, 'full re-up');
+    // 0007 impact on B DB behavior: direct deletes of approval-gated rows now blocked
+    // (previously gap G-B); approval/rejection functions exist with SECURITY DEFINER.
+    await expectSqlError(
+      client,
+      'DELETE FROM model_rule_versions WHERE id = $1::uuid',
+      ['71000000-0000-4000-8000-000000000002'],
+      '55000',
+      /immutable/
+    );
+    await expectSqlError(
+      client,
+      'DELETE FROM layout_template_versions WHERE id = $1::uuid',
+      ['81000000-0000-4000-8000-000000000002'],
+      '55000',
+      /immutable/
+    );
+    const rejectProbe = await client.query<{ proname: string; prosecdef: boolean }>(
+      `SELECT p.proname, p.prosecdef FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+       WHERE n.nspname='public' AND p.proname IN ('ais_reject_model_rule_version','ais_reject_layout_template_version')
+       ORDER BY p.proname`
+    );
+    assert.deepEqual(
+      rejectProbe.rows.map((row) => [row.proname, row.prosecdef]),
+      [
+        ['ais_reject_layout_template_version', true],
+        ['ais_reject_model_rule_version', true]
+      ]
+    );
+    log('0007 behavior verified: direct DELETE of model_rule_versions/layout_template_versions blocked 55000; reject functions SECURITY DEFINER present');
 
     // -----------------------------------------------------------------------
     // 2) Source frozen values / CHECK / legacy / byte_length octet_length
@@ -932,11 +1067,12 @@ async function main(): Promise<void> {
     );
     assert.equal(failSchema.rows[0]?.row_count, 6);
     assert.equal(failSchema.rows[0]?.tables, 23, '0000-0005 baseline should retain its 23 tables');
-    log(`failed 0006 DDL transaction rolled back cleanly: schema_migrations rows=${failSchema.rows[0]?.row_count}, no 0006 objects`);
+    assert0007Absent(await schema0007Snapshot(failClient));
+    log(`failed 0006 DDL transaction rolled back cleanly: schema_migrations rows=${failSchema.rows[0]?.row_count}, no 0006/0007 objects`);
     await assertVectorAbsent(failConn, 'after failed DDL transaction');
 
     // -----------------------------------------------------------------------
-    // Final full migrate down clean (0006..0000)
+    // Final full migrate down clean (0007..0000)
     // -----------------------------------------------------------------------
     const fullDown = runOk('bash', [join(dbDir, 'scripts', 'migrate.sh'), 'down', mainConn]);
     log(`full migrate down:\n${fullDown.stdout.trim()}`);
@@ -951,10 +1087,11 @@ async function main(): Promise<void> {
     assert.equal(clean.rows[0]?.functions, 0);
     assert.equal(clean.rows[0]?.migrations, 0);
     assert0006Absent(await schemaObjectSnapshot(client));
+    assert0007Absent(await schema0007Snapshot(client));
     await assertVectorAbsent(mainConn, 'after final full down');
     log('final full down clean: 0 base tables (excluding schema_migrations), 0 public functions, 0 schema_migrations rows, 0 vector extensions');
 
-    log(`ALL p0/data ${P0_DATA_COMMIT} 0006 SQL VALIDATIONS PASSED`);
+    log(`ALL p0/data ${P0_DATA_COMMIT} 0000-0007 SQL VALIDATIONS PASSED`);
   } finally {
     for (const client of clients) {
       await client.end().catch(() => undefined);

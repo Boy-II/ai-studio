@@ -3,31 +3,41 @@ import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { createTestDatabase, runPsql } from './helpers.ts';
 
-describe('A-group data layer p0/data 79d4629 AC04-AC06 verification', () => {
-  it('applies the formal p0-data 0000-0006 migrations and fixtures on an isolated database and passes AC04, AC05, AC06 SQL suites', async () => {
+describe('A-group data layer p0/data 14cacc0 AC04-AC06 verification', () => {
+  it('applies the formal p0-data 0000-0007 migrations and fixtures on an isolated database and passes AC04, AC05, AC06 SQL suites', async () => {
     const db = await createTestDatabase();
     const dbDir = process.env.AI_STUDIO_TEST_P0_DATA_DB_DIR;
     const commit = process.env.AI_STUDIO_TEST_P0_DATA_COMMIT;
     const expected0006Sha = process.env.AI_STUDIO_TEST_0006_UP_SHA256;
     assert.ok(dbDir, 'AI_STUDIO_TEST_P0_DATA_DB_DIR must be set by test/run-tests.ts');
-    assert.equal(commit, '79d462910d7efe97afa7fd09f02b6e1717ea07bf');
+    assert.equal(commit, '14cacc020b3547fabfc32e947615eb16a2d4991f');
     assert.equal(expected0006Sha, '45ff32c703735bafacabac047e8edd3a7594d2faddb651b278ccfb2fde7ffc9f');
 
     const migrations = runPsql(db.conninfo, [
       '-Atc',
       'SELECT count(*) FROM schema_migrations'
     ]);
-    assert.equal(Number(migrations.stdout.trim()), 7);
+    assert.equal(Number(migrations.stdout.trim()), 8);
     const row0006 = runPsql(db.conninfo, [
       '-Atc',
       "SELECT checksum FROM schema_migrations WHERE migration = '0006_scenes_instances'"
     ]);
     assert.equal(row0006.stdout.trim(), expected0006Sha);
+    const row0007 = runPsql(db.conninfo, [
+      '-Atc',
+      "SELECT checksum FROM schema_migrations WHERE migration = '0007_approval_integrity'"
+    ]);
+    assert.equal(row0007.stdout.trim(), 'a4c351c904c990f68a07780e7810bc845f9bd53fa0c8d8dd23b9a98b7c335fe8');
     const objects = runPsql(db.conninfo, [
       '-Atc',
-      "SELECT to_regclass('public.scenes')::text || ',' || to_regclass('public.scene_instances')::text"
+      "SELECT to_regclass('public.scenes')::text || ',' || to_regclass('public.scene_instances')::text || ',' || (to_regclass('public.model_rule_versions') IS NOT NULL)::text"
     ]);
-    assert.equal(objects.stdout.trim(), 'scenes,scene_instances');
+    assert.equal(objects.stdout.trim(), 'scenes,scene_instances,true');
+    const integrityTriggers = runPsql(db.conninfo, [
+      '-Atc',
+      "SELECT count(*) FROM pg_trigger WHERE tgname IN ('trg_model_rule_versions_forbid_delete','trg_model_rules_forbid_delete','trg_layout_template_versions_forbid_delete','trg_layout_templates_forbid_delete','trg_rule_approval_events_guard_insert')"
+    ]);
+    assert.equal(Number(integrityTriggers.stdout.trim()), 5);
 
     const suites: Array<{ file: string; marker: string }> = [
       { file: 'ac04_vocabulary_rollback_and_rule_isolation.sql', marker: 'AC04 PASS' },
