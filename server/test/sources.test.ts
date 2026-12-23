@@ -376,7 +376,7 @@ describe('source preservation API', () => {
       '「角色設定集」p.12',
       '作者：某某',
       '角色設定（初版）',
-      '《原神》：角色設定；「初版」！—…・（測試）'
+      '《原神》：角色設定；「初版」！？—…・（測試）'
     ];
     for (const [index, reference] of positiveReferences.entries()) {
       const title = `R1 全形標點正例 ${index}`;
@@ -438,7 +438,6 @@ describe('source preservation API', () => {
       '角色<設定>',
       '角色；token=abc',
       '角色＝設定',
-      '角色？設定',
       '角色＆設定',
       '角色％20設定',
       '角色＜設定＞',
@@ -495,7 +494,6 @@ describe('source preservation API', () => {
       '角色％20設定',
       '角色＜設定＞',
       '角色＝設定',
-      '角色？設定',
       '角色＞設定',
       '角色＜設定',
       'see https：//evil.example/p'
@@ -528,7 +526,7 @@ describe('source preservation API', () => {
     // No generic ASCII-scheme-prefix rejection: Chinese/ASCII labels such as
     // Note: §3 / Note：§3 / MOSS：官方 remain safe plain references and are not
     // interpreted as schemes (only dangerous schemes/uncleaned URLs are blocked).
-    for (const allowedLabel of ['Note: §3', 'Note：§3', 'MOSS：官方']) {
+    for (const allowedLabel of ['Note: §3', 'Note：§3', 'MOSS：官方', '角色？設定']) {
       const title = `R1-B1 安全標籤 ${allowedLabel}`;
       const labelResponse = await request(server.baseUrl, 'POST', '/api/v1/sources', {
         title,

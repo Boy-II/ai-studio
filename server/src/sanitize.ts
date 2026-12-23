@@ -13,12 +13,13 @@ const SAFE_PARAM_VALUE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 /**
  * Conservative positive allowlist for non-URL plain source_reference text.
  * R1: allows common Traditional-Chinese fullwidth punctuation ONLY here (plain
- * source_reference, never URL query params): ，。、：；「」『』《》〈〉（）！—…・
- * R1-B1: fullwidth query/meta characters ＝？＆％＜＞ and ASCII = ? & % < > are
- * excluded/rejected; fullwidth colon/letters are scheme-checked via NFKC.
+ * source_reference, never URL query params): ，。、：；「」『』《》〈〉（）！？—…・
+ * R1-B1: fullwidth meta ＝＆％＜＞ and ASCII = ? & % < > are excluded/rejected;
+ * fullwidth colon/letters are scheme-checked via NFKC; fullwidth ？ remains a
+ * safe plain-reference punctuation (e.g. comprehensive positive example).
  */
 const SAFE_PLAIN_REFERENCE_PATTERN =
-  /^[\p{L}\p{N}\p{M}\s._\-§:#()\[\]/，。、：；「」『』《》〈〉（）！—…・]+$/u;
+  /^[\p{L}\p{N}\p{M}\s._\-§:#()\[\]/，。、：；「」『』《》〈〉（）！？—…・]+$/u;
 
 const ALLOWED_URL_PROTOCOLS = new Set(['http:', 'https:']);
 const WHOLE_URI_PATTERN = /^[a-zA-Z][a-zA-Z0-9+.-]*:[^\s]*$/;
@@ -197,7 +198,7 @@ export function sanitizeUrl(raw: string, field: string): string {
  * - Plain non-URL references are retained only if they pass a conservative
  *   positive character allowlist (Unicode letters/numbers/marks, whitespace,
  *   . _ - § : / # ( ) [ ] plus common fullwidth punctuation
- *   ，。、：；「」『』《》〈〉（）！—…・; fullwidth query/meta ＝？＆％＜＞ and ASCII
+ *   ，。、：；「」『』《》〈〉（）！？—…・; fullwidth meta ＝＆％＜＞ and ASCII
  *   = ? & % < > ; control, quotes... are rejected) and contain no
  *   Bearer/token/sk-like credential pattern, sensitive assignment
  *   (token=, www.h.com/?token=x), or dangerous scheme; otherwise 400 invalid_url.
