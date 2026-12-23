@@ -28,7 +28,9 @@ const EXPECTED_MIGRATION_UP_SHA256: Record<string, string> = {
 };
 const PROVISIONING_SHA256: Record<string, string> = {
   'roles.sql': '40a35268a640a62de7d84341f4ad42e99daa929d7acc5e56f1c3b3724bf84247',
-  'grants.sql': 'd56a20e055ed0564d28848ecd0ea3591ef64efa762cd5d70d690410ad02fd1f0'
+  'grants.sql': 'd56a20e055ed0564d28848ecd0ea3591ef64efa762cd5d70d690410ad02fd1f0',
+  'run_provisioning_tests.sh':
+    '911b73a01b640e497f174526d0abf569923ab1b7cca938095f26f368551b084e'
 };
 const EXPECTED_MIGRATION_DOWN_SHA256: Record<string, string> = {
   '0000_common_functions': '75048b28733559ed4be1ab131d2b1f8360084c928f6d88068fe2e2fcce9253ac',
@@ -546,7 +548,10 @@ async function main(): Promise<void> {
     }
     log(`verified SHA-256 for all nine p0-data migrations (0000-0008) up and down`);
     for (const [provisioningName, expectedHash] of Object.entries(PROVISIONING_SHA256)) {
-      const provisioningPath = join(dbDir, 'provisioning', provisioningName);
+      const provisioningPath =
+        provisioningName === 'run_provisioning_tests.sh'
+          ? join(dbDir, 'scripts', provisioningName)
+          : join(dbDir, 'provisioning', provisioningName);
       const actualHash = sha256File(provisioningPath);
       assert.equal(
         actualHash,
@@ -554,7 +559,9 @@ async function main(): Promise<void> {
         `unexpected p0-data ${P0_DATA_COMMIT} provisioning/${provisioningName} hash`
       );
     }
-    log(`verified SHA-256 for formal p0-data ${P0_DATA_COMMIT} provisioning roles.sql/grants.sql`);
+    log(
+      `verified SHA-256 for formal p0-data ${P0_DATA_COMMIT} provisioning roles.sql/grants.sql/run_provisioning_tests.sh`
+    );
 
     // Disposable temp copy of the same p0-data db/ without 0006/0007, used only to create
     // a 0000-0005 baseline DB for the intentionally-failed 0006 DDL transaction test.

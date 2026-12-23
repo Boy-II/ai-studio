@@ -23,6 +23,10 @@ const EXPECTED_PROVISIONING_SHA256: Record<string, string> = {
   'roles.sql': '40a35268a640a62de7d84341f4ad42e99daa929d7acc5e56f1c3b3724bf84247',
   'grants.sql': 'd56a20e055ed0564d28848ecd0ea3591ef64efa762cd5d70d690410ad02fd1f0'
 };
+const EXPECTED_PROVISIONING_SCRIPT_SHA256: Record<string, string> = {
+  'run_provisioning_tests.sh':
+    '911b73a01b640e497f174526d0abf569923ab1b7cca938095f26f368551b084e'
+};
 const EXPECTED_MIGRATION_DOWN_SHA256: Record<string, string> = {
   '0000_common_functions': '75048b28733559ed4be1ab131d2b1f8360084c928f6d88068fe2e2fcce9253ac',
   '0001_sources_and_assets': '0bba97118c5d3d75173648e60c0574c7bc57c31c5a6051f55ab163489753bff6',
@@ -93,7 +97,7 @@ function main(): void {
       );
     }
   }
-  // Formal provisioning files from the same pinned p0-data commit (never working tree).
+  // Formal provisioning files/scripts from the same pinned p0-data commit (never working tree).
   for (const [name, expected] of Object.entries(EXPECTED_PROVISIONING_SHA256)) {
     const provisioningPath = join(dbDir, 'provisioning', name);
     if (!existsSync(provisioningPath)) {
@@ -103,6 +107,29 @@ function main(): void {
     if (actual !== expected) {
       throw new Error(
         `p0-data ${P0_DATA_COMMIT} db/provisioning/${name} SHA-256 mismatch: actual=${actual}`
+      );
+    }
+    const tempMirrorPath = join(testDir, `provisioning-${name.replace('.sql', '')}.temp.sql`);
+    if (existsSync(tempMirrorPath)) {
+      const mirrorActual = createHash('sha256')
+        .update(readFileSync(tempMirrorPath))
+        .digest('hex');
+      if (mirrorActual !== expected) {
+        throw new Error(
+          `B temp mirror ${tempMirrorPath} differs from committed p0-data ${P0_DATA_COMMIT} ${name}: actual=${mirrorActual}`
+        );
+      }
+    }
+  }
+  for (const [name, expected] of Object.entries(EXPECTED_PROVISIONING_SCRIPT_SHA256)) {
+    const scriptPath = join(dbDir, 'scripts', name);
+    if (!existsSync(scriptPath)) {
+      throw new Error(`p0-data ${P0_DATA_COMMIT} missing db/scripts/${name}`);
+    }
+    const actual = createHash('sha256').update(readFileSync(scriptPath)).digest('hex');
+    if (actual !== expected) {
+      throw new Error(
+        `p0-data ${P0_DATA_COMMIT} db/scripts/${name} SHA-256 mismatch: actual=${actual}`
       );
     }
   }

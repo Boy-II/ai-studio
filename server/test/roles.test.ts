@@ -183,6 +183,72 @@ describe('least-privilege database roles and startup guard (G blocker 5)', () =>
     console.log('[roles] DBA provisioning contract verified: owner/app/approver separation, exact app allowlist, governance rights only approver');
   });
 
+  it('approver is SELECT-only on vocabulary tables: direct UPDATE/INSERT/DELETE rejected 42501 while rollback function EXECUTE works (0008)', async () => {
+    const roles = testRoles();
+    const pool = new Pool({
+      host: server.databaseConfig.host,
+      port: server.databaseConfig.port,
+      user: roles.approverLogin,
+      database: server.databaseConfig.database
+    });
+    const batchId = '90000000-0000-4000-8000-000000000011';
+    try {
+      const readable = await pool.query<{ count: number }>(
+        'SELECT count(*)::int AS count FROM vocabulary_batches'
+      );
+      assert.equal(Number(readable.rows[0]?.count), 2);
+
+      for (const [label, sql, params] of [
+        [
+          'UPDATE vocabulary_batches',
+          "UPDATE vocabulary_batches SET rollback_reason = 'approver-forged' WHERE id = $1::uuid",
+          [batchId]
+        ],
+        [
+          'UPDATE vocabulary_entries',
+          'UPDATE vocabulary_entries SET is_enabled = false WHERE batch_id = $1::uuid',
+          [batchId]
+        ],
+        [
+          'INSERT vocabulary_effective_events',
+          "INSERT INTO vocabulary_effective_events (batch_id, event_type, actor) VALUES ($1::uuid, 'entry_disabled', 'approver-forged')",
+          [batchId]
+        ],
+        [
+          'DELETE vocabulary_entries',
+          'DELETE FROM vocabulary_entries WHERE batch_id = $1::uuid',
+          [batchId]
+        ]
+      ] as const) {
+        await assert.rejects(
+          pool.query(sql, [...params]),
+          (error: any) => {
+            assert.equal(error.code, '42501', `${label}: ${error.message}`);
+            console.log(
+              `[roles] approver direct ${label} rejected SQLSTATE ${error.code}: ${error.message}`
+            );
+            return true;
+          }
+        );
+      }
+
+      // The 0008 SECURITY DEFINER rollback function remains callable by approver;
+      // unknown UUID reaches the function's P0002 not-found path (not a permission error).
+      await assert.rejects(
+        pool.query(
+          "SELECT * FROM ais_rollback_vocabulary_batch('00000000-0000-4000-8000-000000000000'::uuid, 'approver-probe', NULL)"
+        ),
+        (error: any) => {
+          assert.equal(error.code, 'P0002');
+          console.log('[roles] approver EXECUTE ais_rollback_vocabulary_batch reached function body (P0002 not-found)');
+          return true;
+        }
+      );
+    } finally {
+      await pool.end();
+    }
+  });
+
   it('startup guard rejects owner/approver membership, CREATEROLE/CREATEDB and schema CREATE (N4 negative cases)', async () => {
     const roles = testRoles();
     const host = process.env.AI_STUDIO_TEST_PGHOST as string;
