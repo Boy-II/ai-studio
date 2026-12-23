@@ -1131,6 +1131,8 @@ export async function getOutputInputs(
     // model_scope (the value is present in analysis_rules_api). Enrich from the
     // view via app SELECT, preserving A's rule order, every other field and
     // legacy nulls; fail closed if any returned rule id is missing from the view.
+    // The enrichment is idempotent: if A later includes model_scope, preserve it
+    // only after verifying it matches analysis_rules_api (mismatch fails closed).
     if (data.rules !== undefined) {
       if (!Array.isArray(data.rules)) {
         throw new Error('ais_output_inputs returned a non-array rules field');
@@ -1167,11 +1169,25 @@ export async function getOutputInputs(
             );
           }
           const modelScope = scopeById.get(ruleId) ?? null;
+          const rawHasScope = Object.prototype.hasOwnProperty.call(rawRule, 'model_scope');
+          if (rawHasScope) {
+            const rawScope = rawRule.model_scope;
+            if (rawScope !== null && typeof rawScope !== 'string') {
+              throw new Error(
+                `output inputs rule ${ruleId} has non-string/non-null model_scope`
+              );
+            }
+            if (rawScope !== modelScope) {
+              throw new Error(
+                `output inputs rule ${ruleId} model_scope mismatch between ais_output_inputs and analysis_rules_api`
+              );
+            }
+          }
           const enriched: JsonObject = {};
-          let inserted = false;
+          let inserted = rawHasScope;
           for (const [key, value] of Object.entries(rawRule)) {
             enriched[key] = value;
-            if (key === 'model_applicability') {
+            if (!rawHasScope && key === 'model_applicability') {
               enriched.model_scope = modelScope;
               inserted = true;
             }
