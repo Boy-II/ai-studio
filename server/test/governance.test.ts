@@ -174,6 +174,54 @@ describe('canonical governance routes: independent approver connection + trusted
     assert.equal(unknownToken.status, 403, unknownToken.text);
     assert.equal(unknownToken.json.error.code, 'forbidden');
 
+    // Same-origin / proxy headers and non-Authorization token headers are never
+    // trusted as an identity, even when they carry the configured token value.
+    const proxyHeadersOnly = await request(
+      configuredServer.baseUrl,
+      'POST',
+      `/api/v1/vocabulary-batches/${batchId}/rollback`,
+      {},
+      {
+        headers: {
+          Origin: 'http://127.0.0.1',
+          Referer: 'http://127.0.0.1/',
+          'X-Forwarded-For': '127.0.0.1',
+          'X-Forwarded-Proto': 'https',
+          'X-Forwarded-User': TRUSTED_ACTOR,
+          'X-Forwarded-Email': 'trusted@example.invalid',
+          'X-AI-Studio-Operator-Token': TEST_TOKEN
+        }
+      }
+    );
+    assert.equal(proxyHeadersOnly.status, 403, proxyHeadersOnly.text);
+    assert.equal(proxyHeadersOnly.json.error.code, 'forbidden');
+    assert.equal(proxyHeadersOnly.json.error.details[0].field, 'authorization');
+
+    // Body claims / query token without Authorization: Bearer are not identity.
+    const bodyClaimsOnly = await request(
+      configuredServer.baseUrl,
+      'POST',
+      `/api/v1/vocabulary-batches/${batchId}/rollback`,
+      {
+        authorization: `Bearer ${TEST_TOKEN}`,
+        token: TEST_TOKEN,
+        operator: TRUSTED_ACTOR,
+        actor: 'Body Claim Actor'
+      }
+    );
+    assert.equal(bodyClaimsOnly.status, 403, bodyClaimsOnly.text);
+    assert.equal(bodyClaimsOnly.json.error.code, 'forbidden');
+    assert.equal(bodyClaimsOnly.json.error.details[0].field, 'authorization');
+
+    const queryTokenOnly = await request(
+      configuredServer.baseUrl,
+      'POST',
+      `/api/v1/vocabulary-batches/${batchId}/rollback?token=${encodeURIComponent(TEST_TOKEN)}`,
+      {}
+    );
+    assert.equal(queryTokenOnly.status, 403, queryTokenOnly.text);
+    assert.equal(queryTokenOnly.json.error.code, 'forbidden');
+
     const bodyActor = await request(
       configuredServer.baseUrl,
       'POST',

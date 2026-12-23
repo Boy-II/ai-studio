@@ -84,13 +84,13 @@ function safeTokenEquals(candidate: string, provided: string): boolean {
 }
 
 function extractOperatorToken(req: IncomingMessage): string | null {
+  // Only standard Authorization: Bearer is accepted; proxy forwarding headers
+  // (Origin/Referer/X-Forwarded-*) or body/query claims are never trusted.
   const authHeader = req.headers.authorization;
   if (typeof authHeader === 'string') {
     const match = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
     if (match && match[1] && match[1].trim().length > 0) return match[1].trim();
   }
-  const altHeader = req.headers['x-ai-studio-operator-token'];
-  if (typeof altHeader === 'string' && altHeader.trim().length > 0) return altHeader.trim();
   return null;
 }
 

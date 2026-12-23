@@ -221,6 +221,8 @@ describe('OpenAPI contract', () => {
       JSON.stringify(document.paths['/api/v1/vocabulary-batches/{batch_id}/rollback']),
       /Authorization: Bearer/
     );
+    assert.match(JSON.stringify(document.info.description), /never hardcode or persist operator tokens/);
+    assert.match(JSON.stringify(document.info.description), /Origin\/Referer\/X-Forwarded/);
   });
 
   it('live errors use the unified B error envelope with details array', async () => {

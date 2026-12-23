@@ -54,8 +54,12 @@ info:
       POST /api/v1/rules/{rule_id}/approve and POST /api/v1/rules/{rule_id}/reject (A 0007 ais_approve_* /
       ais_reject_*); there is deliberately no /api/v1/rules/{rule_id}/return route (F must remove/replace /return).
       Governance routes require independent AI_STUDIO_APPROVER_DATABASE_URL (login member of ai_studio_approver;
-      never app fallback) plus server-side operator token->actor identity (Authorization: Bearer token); unset or
-      invalid identity/connection fails closed 403 forbidden, and request body actor is never accepted.
+      never app fallback) plus server-side operator token->actor identity (Authorization: Bearer token only); unset or
+      invalid identity/connection fails closed 403 forbidden, and request body actor is never accepted. Frontends must
+      never hardcode or persist operator tokens; proxies must not unconditionally inject tokens or trust
+      Origin/Referer/X-Forwarded-* as identity; deployment must supply Authorization: Bearer via controlled server-side
+      identity verification/injection or an equivalent trusted flow. Same-origin/proxy headers without a valid token
+      still return 403 with no state change.
       A provisioning p0-data cb03ef6: ai_studio_owner owns public objects/runs migrations; ai_studio_app has exact
       14-table SELECT/INSERT plus listed UPDATE/DELETE and ais_add_character_version only (no UPDATE sources, no
       governance rights); ai_studio_approver (NOLOGIN, never granted to app) holds approval/rollback EXECUTE and
@@ -1473,21 +1477,27 @@ components:
           description: |
             Optional http(s) URL only. Non-http schemes (javascript:, data:, file:, ftp:, foo:, mailto:, etc.)
             and unparseable URLs return 400 validation_error with details[].code=invalid_url and write nothing.
-            Sanitized before any persistence/response: userinfo removed, fragment removed, and query parameters
-            whose decoded (including repeated percent-encoding such as %74oken/%2574oken) name matches
-            /(key|token|sig|secret|passw|pwd|auth|session|sess|sid|cookie|code|jwt|bearer|credential|access)/i
-            removed; each value is also split on ';' and the whole parameter is dropped if any segment contains a
-            sensitive key=value or Bearer token (safe params such as ok=1/x=1 preserved; duplicates handled).
-            Sanitized value is frozen into captured_source; POST/GET/list/snapshot responses never contain secrets.
+            Sanitized before any persistence/response: userinfo removed, fragment removed, and query parameters are
+            retained only by a conservative positive allowlist: raw name and raw value must both match
+            ^[A-Za-z0-9_.-]+$ within length limits and must not be credential/token-like (sensitive pattern
+            /(key|token|sig|secret|passw|pwd|auth|session|sess|sid|cookie|code|jwt|bearer|credential|access)/i,
+            Bearer, sk-/JWT/long hex token patterns). Any raw %, ;, = in value, /, backslash, +, whitespace, encoded
+            or double-encoded name/value (%74oken/%2574oken/%6f%6b), duplicate sensitive name or sensitive value drops
+            the entire parameter (never partially retained); safe params ok=1, x=1, safe_ok=1 (and safe duplicates
+            ok=1&ok=2) are preserved. Sanitized value is frozen into captured_source; POST/GET/list/snapshot responses
+            never contain secrets.
         source_reference:
           type: [string, 'null']
           description: |
-            Optional reference string. Whole/non-URL references: normal plain text (e.g. Note: §3, ok=1/x=1,
-            a=1;ok=2) is preserved; references containing credential patterns (Bearer tokens, token=abc,
-            token%3Dabc, token%253Dabc, www.h.com/?token=x, X-Amz-Credential=..., etc.) or dangerous schemes
-            (javascript:/data:/file:/ftp:/foo:/mailto:) return 400 validation_error details[].code=invalid_url.
-            URL-like http(s) values and embedded http(s) URLs are sanitized with source_url rules; embedded
-            unparseable or non-http(s) URLs are rejected 400 invalid_url. Sanitized/frozen in captured_source.
+            Optional reference string. Whole/non-URL references: plain references are retained only by a
+            conservative positive character allowlist (Unicode letters/numbers/marks, whitespace, ._-§:#()/,=) and
+            only when free of query/Bearer/token/sk-like/www domain patterns (e.g. Note: §3, ok=1/x=1 and normal
+            Chinese references pass; token=abc, token%3Dabc, token%253Dabc, Bearer eyJ..., sk-live-..., www.h.com/?token=x,
+            X-Amz-Credential=..., a=1;ok=2, query/encoding/backslash/markup chars are rejected). References containing
+            credential patterns or dangerous schemes (javascript:/data:/file:/ftp:/foo:/mailto:) return 400
+            validation_error details[].code=invalid_url. URL-like http(s) values and embedded http(s) URLs are
+            sanitized with source_url rules; embedded unparseable or non-http(s) URLs are rejected 400 invalid_url.
+            Sanitized/frozen in captured_source.
         authorization_confirmed_by_boyi:
           type: boolean
           default: false

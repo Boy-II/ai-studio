@@ -155,10 +155,12 @@ describe('source preservation API', () => {
       'https://u:p@h/probe?API_KEY=sk-upper-1&ToKeN=tenant-token-1&access=access-val-1' +
       '&sid=sid-val-1&PHPSESSID=php-sess-1&jwt=jwt-val-1&pwd=pwd-val-1&bearer=bearer-val-1' +
       '&X-Amz-Credential=amz-cred-1&X-Amz-Signature=amz-sig-1&%74oken=enc-token-1' +
-      '&%2574oken=dbl-token-1&a=1%3Btoken%3Dsemi-token-1&safe_ok=1&ok=1&ok=2#frag-secret-1';
+      '&%2574oken=dbl-token-1&a=1%3Btoken%3Dsemi-token-1&token=dup-1&token=dup-2' +
+      '&encodedok=%6f%6b&safe_encoded_key%31=1&slash=x/y&backslash=x%5Cy&space=a%20b' +
+      '&safe_ok=1&ok=1&ok=2&x=1#frag-secret-1';
     const rawReference =
       'https://u:p@h/ref?%2574oken=dbl-ref-token-1&a=1%3Btoken%3Dsemi-ref-token-1' +
-      '&safe_ok=1&ok=1&ok=2#ref-frag-secret-1';
+      '&safe_ok=1&ok=1&ok=2&x=1#ref-frag-secret-1';
     const created = await request(server.baseUrl, 'POST', '/api/v1/sources', {
       title: 'N2 探針 URL',
       category: 'personal_prompt',
@@ -169,10 +171,10 @@ describe('source preservation API', () => {
     });
     assert.equal(created.status, 201, created.text);
     const { source, snapshot } = created.json;
-    assert.equal(source.source_url, 'https://h/probe?safe_ok=1&ok=1&ok=2');
-    assert.equal(source.source_reference, 'https://h/ref?safe_ok=1&ok=1&ok=2');
-    assert.equal(snapshot.captured_source.source_url, 'https://h/probe?safe_ok=1&ok=1&ok=2');
-    assert.equal(snapshot.captured_source.source_reference, 'https://h/ref?safe_ok=1&ok=1&ok=2');
+    assert.equal(source.source_url, 'https://h/probe?safe_ok=1&ok=1&ok=2&x=1');
+    assert.equal(source.source_reference, 'https://h/ref?safe_ok=1&ok=1&ok=2&x=1');
+    assert.equal(snapshot.captured_source.source_url, 'https://h/probe?safe_ok=1&ok=1&ok=2&x=1');
+    assert.equal(snapshot.captured_source.source_reference, 'https://h/ref?safe_ok=1&ok=1&ok=2&x=1');
 
     const secrets = [
       'u:p',
@@ -189,6 +191,10 @@ describe('source preservation API', () => {
       'enc-token-1',
       'dbl-token-1',
       'semi-token-1',
+      'dup-1',
+      'dup-2',
+      'encodedok',
+      'safe_encoded_key',
       'frag-secret-1',
       'dbl-ref-token-1',
       'semi-ref-token-1',
@@ -208,8 +214,8 @@ describe('source preservation API', () => {
       'SELECT source_url, source_reference FROM sources WHERE id = $1::uuid',
       [source.id]
     );
-    assert.equal(sourceRow.rows[0].source_url, 'https://h/probe?safe_ok=1&ok=1&ok=2');
-    assert.equal(sourceRow.rows[0].source_reference, 'https://h/ref?safe_ok=1&ok=1&ok=2');
+    assert.equal(sourceRow.rows[0].source_url, 'https://h/probe?safe_ok=1&ok=1&ok=2&x=1');
+    assert.equal(sourceRow.rows[0].source_reference, 'https://h/ref?safe_ok=1&ok=1&ok=2&x=1');
     const snapshotRow = await server.api.db.query(
       'SELECT captured_source::text AS captured FROM source_snapshots WHERE id = $1::uuid',
       [snapshot.id]
@@ -255,7 +261,7 @@ describe('source preservation API', () => {
       1
     );
 
-    for (const normalRef of ['Note: §3', 'ok=1/x=1', 'a=1;ok=2']) {
+    for (const normalRef of ['Note: §3', 'ok=1/x=1', 'MOSS 官方海報排版說明 §14']) {
       const plain = await request(server.baseUrl, 'POST', '/api/v1/sources', {
         title: `N2 正常參考 ${normalRef}`,
         category: 'personal_prompt',
@@ -317,7 +323,13 @@ describe('source preservation API', () => {
       '?sid=sid-9',
       'see javascript:alert(1)',
       'see https://u:p@',
-      'Bearer bare-token'
+      'Bearer bare-token',
+      'sk-live-abc123',
+      'a=1;ok=2',
+      'ref ?foo=bar',
+      'ref value%20space',
+      'ref <script>',
+      'ref \\slash'
     ];
     for (const [index, value] of badReferences.entries()) {
       const title = `N2 bad-ref-${index}`;
