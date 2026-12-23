@@ -145,11 +145,16 @@ describe('source preservation API', () => {
       title: '另有再散布授權證據',
       category: 'official_skill',
       provider: '柏毅',
-      redistribution_authorization_evidence: '授權信 2026-12-01 #A-7',
+      redistribution_evidence: { reference: '授權信 2026-12-01 #A-7', allows_redistribution: true },
       raw_text: '可再散布原文'
     });
     assert.equal(redistribution.status, 201);
     assert.equal(redistribution.json.source.redistribution_allowed, true);
+    assert.equal(redistribution.json.source.redistribution_status, 'allowed');
+    assert.deepEqual(redistribution.json.source.redistribution_evidence, {
+      reference: '授權信 2026-12-01 #A-7',
+      allows_redistribution: true
+    });
   });
 
   it('rejects mutation of source snapshots at the API and database layers', async () => {
@@ -286,7 +291,7 @@ describe('source preservation API', () => {
     assert.notEqual(computed.rows[0].bytes, computed.rows[0].chars);
   });
 
-  it('supports canonical redistribution evidence three states and legacy string compatibility', async () => {
+  it('supports canonical redistribution evidence three states and rejects legacy string writes', async () => {
     const denied = await request(server.baseUrl, 'POST', '/api/v1/sources', {
       title: '再散布 denied',
       category: 'community_skill',
@@ -334,25 +339,30 @@ describe('source preservation API', () => {
     assert.equal(notEvaluated.json.source.redistribution_allowed, false);
     assert.equal(notEvaluated.json.source.redistribution_evidence, null);
     assert.equal(notEvaluated.json.source.redistribution_authorization_evidence, null);
+    const storedNullEvidence = await server.api.db.query(
+      'SELECT redistribution_evidence FROM sources WHERE id = $1::uuid',
+      [notEvaluated.json.source.id]
+    );
+    assert.deepEqual(storedNullEvidence.rows[0].redistribution_evidence, {});
 
-    const legacy = await request(server.baseUrl, 'POST', '/api/v1/sources', {
+    const legacyWrite = await request(server.baseUrl, 'POST', '/api/v1/sources', {
       title: '舊字串 evidence',
       category: 'personal_prompt',
       provider: '柏毅',
       redistribution_authorization_evidence: 'legacy ref-001',
       raw_text: 'legacy 原文'
     });
-    assert.equal(legacy.status, 201);
-    assert.equal(legacy.json.source.redistribution_status, 'allowed');
-    assert.equal(legacy.json.source.redistribution_allowed, true);
-    assert.deepEqual(legacy.json.source.redistribution_evidence, {
-      reference: 'legacy ref-001',
-      allows_redistribution: true
-    });
-    assert.equal(legacy.json.source.redistribution_authorization_evidence, 'legacy ref-001');
+    assert.equal(legacyWrite.status, 400);
+    assert.equal(legacyWrite.json.error.code, 'validation_error');
+    assert.equal(legacyWrite.json.error.details[0].field, 'redistribution_authorization_evidence');
+    assert.equal(legacyWrite.json.error.details[0].code, 'legacy_field_not_writable');
+    const legacyWriteCount = await server.api.db.query(
+      "SELECT count(*)::int AS count FROM sources WHERE title = '舊字串 evidence'"
+    );
+    assert.equal(legacyWriteCount.rows[0].count, 0);
 
     const malformedMissingBool = await request(server.baseUrl, 'POST', '/api/v1/sources', {
-      title: 'malformed evidence',
+      title: 'malformed missing bool',
       category: 'personal_prompt',
       provider: '柏毅',
       redistribution_evidence: { reference: 'missing-bool' },
@@ -361,6 +371,44 @@ describe('source preservation API', () => {
     assert.equal(malformedMissingBool.status, 400);
     assert.equal(malformedMissingBool.json.error.code, 'validation_error');
     assert.equal(malformedMissingBool.json.error.details[0].field, 'redistribution_evidence.allows_redistribution');
+
+    const malformedUnknownKey = await request(server.baseUrl, 'POST', '/api/v1/sources', {
+      title: 'malformed unknown key',
+      category: 'personal_prompt',
+      provider: '柏毅',
+      redistribution_evidence: { reference: 'x', allows_redistribution: true, extra: 1 },
+      raw_text: 'x'
+    });
+    assert.equal(malformedUnknownKey.status, 400);
+    assert.equal(malformedUnknownKey.json.error.code, 'validation_error');
+    assert.equal(malformedUnknownKey.json.error.details[0].code, 'unknown_field');
+
+    const malformedWrongType = await request(server.baseUrl, 'POST', '/api/v1/sources', {
+      title: 'malformed wrong type',
+      category: 'personal_prompt',
+      provider: '柏毅',
+      redistribution_evidence: { reference: 'x', allows_redistribution: 'true' },
+      raw_text: 'x'
+    });
+    assert.equal(malformedWrongType.status, 400);
+    assert.equal(malformedWrongType.json.error.code, 'validation_error');
+    assert.equal(malformedWrongType.json.error.details[0].field, 'redistribution_evidence.allows_redistribution');
+
+    const malformedEmptyRef = await request(server.baseUrl, 'POST', '/api/v1/sources', {
+      title: 'malformed empty ref',
+      category: 'personal_prompt',
+      provider: '柏毅',
+      redistribution_evidence: { reference: '   ', allows_redistribution: true },
+      raw_text: 'x'
+    });
+    assert.equal(malformedEmptyRef.status, 400);
+    assert.equal(malformedEmptyRef.json.error.code, 'validation_error');
+
+    const failedInsertCounts = await server.api.db.query(
+      `SELECT count(*)::int AS count FROM sources
+       WHERE title IN ('malformed missing bool', 'malformed unknown key', 'malformed wrong type', 'malformed empty ref')`
+    );
+    assert.equal(failedInsertCounts.rows[0].count, 0);
 
     const bothForms = await request(server.baseUrl, 'POST', '/api/v1/sources', {
       title: 'both evidence forms',
@@ -373,6 +421,146 @@ describe('source preservation API', () => {
     assert.equal(bothForms.status, 400);
     assert.equal(bothForms.json.error.code, 'validation_error');
     assert.equal(bothForms.json.error.details[0].code, 'conflict');
+  });
+
+  it('fails closed on legacy/malformed stored evidence and old captured_source shapes without rewriting', async () => {
+    const created = await request(server.baseUrl, 'POST', '/api/v1/sources', {
+      title: 'fail-closed source',
+      category: 'community_skill',
+      provider: '第三方',
+      third_party_auto_fetched: true,
+      redistribution_evidence: { reference: 'deny-initial', allows_redistribution: false },
+      raw_text: 'fail-closed 原文'
+    });
+    assert.equal(created.status, 201);
+    const sourceId = created.json.source.id;
+    const initialSnapshot = created.json.snapshot;
+    assert.equal(initialSnapshot.captured_source.redistribution_status, 'denied');
+
+    const fixtureSource = await request(
+      server.baseUrl,
+      'GET',
+      '/api/v1/sources/10000000-0000-4000-8000-000000000001'
+    );
+    assert.equal(fixtureSource.status, 200);
+    assert.equal(fixtureSource.json.redistribution_status, 'not_evaluated');
+    assert.equal(fixtureSource.json.redistribution_evidence, null);
+    assert.equal(fixtureSource.json.redistribution_allowed, false);
+
+    // Legacy JSON string in sources.redistribution_evidence -> fail closed not_evaluated,
+    // original string retained only in legacy display field; old snapshot stays frozen.
+    await server.api.db.query(
+      "UPDATE sources SET redistribution_evidence = '\"legacy raw evidence\"'::jsonb WHERE id = $1::uuid",
+      [sourceId]
+    );
+    const legacySource = await request(server.baseUrl, 'GET', `/api/v1/sources/${sourceId}`);
+    assert.equal(legacySource.status, 200);
+    assert.equal(legacySource.json.redistribution_status, 'not_evaluated');
+    assert.equal(legacySource.json.redistribution_evidence, null);
+    assert.equal(legacySource.json.redistribution_allowed, false);
+    assert.equal(legacySource.json.redistribution_authorization_evidence, 'legacy raw evidence');
+    const frozenSnapshot = await request(
+      server.baseUrl,
+      'GET',
+      `/api/v1/source_snapshots/${initialSnapshot.id}`
+    );
+    assert.equal(frozenSnapshot.status, 200);
+    assert.deepEqual(frozenSnapshot.json, initialSnapshot);
+    assert.equal(frozenSnapshot.json.captured_source.redistribution_status, 'denied');
+
+    // New snapshot from a legacy-string source freezes fail-closed values + legacy raw text.
+    const afterLegacy = await request(
+      server.baseUrl,
+      'POST',
+      `/api/v1/sources/${sourceId}/snapshots`,
+      { raw_text: 'legacy-era snapshot' }
+    );
+    assert.equal(afterLegacy.status, 201);
+    assert.equal(afterLegacy.json.captured_source.redistribution_status, 'not_evaluated');
+    assert.equal(afterLegacy.json.captured_source.redistribution_evidence, null);
+    assert.equal(afterLegacy.json.captured_source.redistribution_allowed, false);
+    assert.equal(
+      afterLegacy.json.captured_source.redistribution_authorization_evidence,
+      'legacy raw evidence'
+    );
+
+    // Sources updated to canonical allowed must not rewrite an already-frozen snapshot.
+    await server.api.db.query(
+      `UPDATE sources SET redistribution_evidence = '{"reference":"later-allowed","allows_redistribution":true}'::jsonb
+       WHERE id = $1::uuid`,
+      [sourceId]
+    );
+    const sourceNowAllowed = await request(server.baseUrl, 'GET', `/api/v1/sources/${sourceId}`);
+    assert.equal(sourceNowAllowed.json.redistribution_status, 'allowed');
+    const legacyEraSnapshot = await request(
+      server.baseUrl,
+      'GET',
+      `/api/v1/source_snapshots/${afterLegacy.json.id}`
+    );
+    assert.deepEqual(legacyEraSnapshot.json, afterLegacy.json);
+
+    // JSON null / malformed stored values all fail closed (no throw/409/inference).
+    const malformedValues = [
+      'null',
+      '[]',
+      '42',
+      'true',
+      '{"reference":"missing-bool"}',
+      '{"reference":"x","allows_redistribution":true,"extra":1}',
+      '{"reference":"","allows_redistribution":true}',
+      '{"reference":"x","allows_redistribution":"true"}'
+    ];
+    for (const json of malformedValues) {
+      await server.api.db.query(
+        `UPDATE sources SET redistribution_evidence = $1::jsonb WHERE id = $2::uuid`,
+        [json, sourceId]
+      );
+      const response = await request(server.baseUrl, 'GET', `/api/v1/sources/${sourceId}`);
+      assert.equal(response.status, 200, `json ${json} should not fail: ${response.text}`);
+      assert.equal(response.json.redistribution_status, 'not_evaluated');
+      assert.equal(response.json.redistribution_evidence, null);
+      assert.equal(response.json.redistribution_allowed, false);
+    }
+
+    // Old 30075d9-shaped captured_source (no new evidence/status keys) with legacy string +
+    // old redistribution_allowed=true is normalized fail-closed on read and NOT rewritten.
+    const oldShapeCaptured = {
+      source_id: sourceId,
+      title: 'old-shape snapshot',
+      category: 'community_skill',
+      provider: '第三方',
+      source_url: null,
+      source_reference: null,
+      authorization_confirmed_by_boyi: true,
+      third_party_auto_fetched: true,
+      boyi_authorization_effective: false,
+      redistribution_authorization_evidence: 'legacy frozen raw',
+      redistribution_allowed: true,
+      metadata: {}
+    };
+    const oldInsert = await server.api.db.query(
+      `INSERT INTO source_snapshots
+         (source_id, version_no, raw_title, raw_content, captured_by, metadata, captured_source)
+       VALUES ($1::uuid, 99, 'old', 'old-shape content', 'test', '{}'::jsonb, $2::jsonb)
+       RETURNING id, captured_source::text AS captured_text`,
+      [sourceId, JSON.stringify(oldShapeCaptured)]
+    );
+    const oldSnapshotId = oldInsert.rows[0].id;
+    const storedBefore = oldInsert.rows[0].captured_text;
+    const oldRead = await request(server.baseUrl, 'GET', `/api/v1/source_snapshots/${oldSnapshotId}`);
+    assert.equal(oldRead.status, 200, oldRead.text);
+    assert.equal(oldRead.json.captured_source.redistribution_status, 'not_evaluated');
+    assert.equal(oldRead.json.captured_source.redistribution_evidence, null);
+    assert.equal(oldRead.json.captured_source.redistribution_allowed, false);
+    assert.equal(
+      oldRead.json.captured_source.redistribution_authorization_evidence,
+      'legacy frozen raw'
+    );
+    const storedAfter = await server.api.db.query(
+      'SELECT captured_source::text AS captured_text FROM source_snapshots WHERE id = $1::uuid',
+      [oldSnapshotId]
+    );
+    assert.equal(storedAfter.rows[0].captured_text, storedBefore);
   });
 
   it('validates source input and malformed JSON', async () => {

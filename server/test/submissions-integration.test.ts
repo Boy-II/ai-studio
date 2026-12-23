@@ -105,12 +105,15 @@ function expectedEligibility(source: any): {
   };
 }
 
-function cSourceInput(source: any): Record<string, any> {
-  const thirdParty = source.third_party_auto_fetched === true;
-  const selfConfirmed = thirdParty ? false : source.boyi_authorization_effective === true;
+function cSourceInput(source: any, snapshot: any): Record<string, any> {
+  const captured = snapshot.captured_source;
+  const thirdParty = captured.third_party_auto_fetched === true;
+  const selfConfirmed = thirdParty ? false : captured.boyi_authorization_effective === true;
   const authorization: Record<string, any> = { self_confirmed: selfConfirmed };
   if (selfConfirmed) authorization.confirmed_by = '柏毅';
-  if (source.redistribution_evidence) authorization.redistribution_evidence = source.redistribution_evidence;
+  if (captured.redistribution_evidence) {
+    authorization.redistribution_evidence = captured.redistribution_evidence;
+  }
   return {
     category: source.category,
     provider: source.provider,
@@ -126,14 +129,18 @@ function cBaselineEligibility(source: any, snapshot: any): {
   selected_cloud_endpoint_send_eligible: boolean;
   redistribution_status: string;
 } {
+  const captured = snapshot.captured_source;
   const service = new AnalysisService();
-  const cSource = service.create_source(cSourceInput(source));
+  const cSource = service.create_source(cSourceInput(source, snapshot));
   const cSnapshot = service.create_snapshot({
     source_id: cSource.id,
     content: snapshot.raw_text
   });
-  assert.equal(cSource.authorization.self_confirmed, source.third_party_auto_fetched ? false : source.boyi_authorization_effective);
-  if (source.third_party_auto_fetched) {
+  assert.equal(
+    cSource.authorization.self_confirmed,
+    captured.third_party_auto_fetched ? false : captured.boyi_authorization_effective === true
+  );
+  if (captured.third_party_auto_fetched) {
     assert.equal(cSource.authorization.self_confirmed, false);
   }
   return {
@@ -464,6 +471,57 @@ describe('analysis submissions B+C+PG+loopback stub integration', () => {
       localMixed.json.results.map((r: any) => [r.item_id, r.status]),
       items.map((item) => [item.label, 'sent'])
     );
+  });
+
+  it('uses frozen snapshot captured_source after sources evidence changes; status changes do not affect eligibility', async () => {
+    const item = await createBItem(server.baseUrl, 'frozen-evidence', {
+      category: 'community_skill',
+      thirdParty: true,
+      confirmed: false,
+      evidence: { reference: 'frozen-allow-001', allows_redistribution: true }
+    });
+    assert.equal(item.source.redistribution_status, 'allowed');
+    assert.equal(item.snapshot.captured_source.redistribution_status, 'allowed');
+
+    // Mutate mutable sources row to denied; old snapshot frozen allowed; submission must use frozen snapshot.
+    await server.api.db.query(
+      `UPDATE sources SET redistribution_evidence = '{"reference":"later-denied","allows_redistribution":false}'::jsonb
+       WHERE id = $1::uuid`,
+      [item.source.id]
+    );
+    const sourceNow = await request(server.baseUrl, 'GET', `/api/v1/sources/${item.source.id}`);
+    assert.equal(sourceNow.status, 200);
+    assert.equal(sourceNow.json.redistribution_status, 'denied');
+    const snapshotNow = await request(
+      server.baseUrl,
+      'GET',
+      `/api/v1/source_snapshots/${item.snapshot.id}`
+    );
+    assert.equal(snapshotNow.status, 200);
+    assert.equal(snapshotNow.json.captured_source.redistribution_status, 'allowed');
+    assert.deepEqual(snapshotNow.json.captured_source.redistribution_evidence, {
+      reference: 'frozen-allow-001',
+      allows_redistribution: true
+    });
+
+    const cEligibility = cBaselineEligibility(item.source, snapshotNow.json);
+    assert.deepEqual(cEligibility, {
+      selected_local_endpoint_send_eligible: true,
+      selected_cloud_endpoint_send_eligible: true,
+      redistribution_status: 'allowed'
+    });
+    const submitted = await request(server.baseUrl, 'POST', '/api/v1/analysis/submissions', {
+      endpoint_kind: 'cloud',
+      endpoint_label: 'stub-cloud',
+      items: [
+        { item_id: 'frozen', source_id: item.source.id, snapshot_id: item.snapshot.id }
+      ]
+    });
+    assert.equal(submitted.status, 200, submitted.text);
+    assert.equal(submitted.json.sent_count, 1);
+    assert.deepEqual(submitted.json.results[0].eligibility, cEligibility);
+    assert.equal(cloudStub.requests.length, 1);
+    assertMinimalPayload(cloudStub.requests[0]!.body, item, 'cloud', 'stub-cloud');
   });
 
   it('rejects request-level errors before any endpoint call and never redirects or falls back on endpoint failure', async () => {

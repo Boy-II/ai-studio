@@ -36,7 +36,11 @@ const SOURCE_CATEGORIES: readonly SourceCategory[] = [
   'community_skill'
 ];
 
-const CAPTURED_SOURCE_KEYS = [
+// Base keys present in both inherited captured_source shapes. New snapshots
+// also freeze redistribution_evidence/redistribution_status, while legacy
+// 30075d9 snapshots only have the legacy display/allowed fields and are
+// normalized fail-closed on read without rewriting the stored JSON.
+const CAPTURED_SOURCE_BASE_KEYS = [
   'source_id',
   'title',
   'category',
@@ -48,8 +52,6 @@ const CAPTURED_SOURCE_KEYS = [
   'boyi_authorization_effective',
   'redistribution_authorization_evidence',
   'redistribution_allowed',
-  'redistribution_evidence',
-  'redistribution_status',
   'metadata'
 ] as const;
 
@@ -169,9 +171,39 @@ function requireCategory(obj: JsonObject, field: string): SourceCategory {
   return value;
 }
 
-function isCompleteCapturedSource(value: unknown): value is CapturedSource {
-  if (!isPlainObject(value)) return false;
-  return CAPTURED_SOURCE_KEYS.every((key) => Object.prototype.hasOwnProperty.call(value, key));
+function capturedSourceFromStored(value: unknown): CapturedSource | null {
+  if (!isPlainObject(value)) return null;
+  if (!CAPTURED_SOURCE_BASE_KEYS.every((key) => Object.prototype.hasOwnProperty.call(value, key))) {
+    return null;
+  }
+  const hasCanonicalEvidenceField = Object.prototype.hasOwnProperty.call(
+    value,
+    'redistribution_evidence'
+  );
+  const frozenEvidence = hasCanonicalEvidenceField
+    ? value.redistribution_evidence
+    : value.redistribution_authorization_evidence;
+  const redistribution = unpackRedistributionEvidence(frozenEvidence);
+  const legacyDisplay =
+    typeof value.redistribution_authorization_evidence === 'string'
+      ? value.redistribution_authorization_evidence
+      : redistribution.legacy_reference;
+  return {
+    source_id: value.source_id as string,
+    title: value.title as string,
+    category: value.category as SourceCategory,
+    provider: value.provider as string,
+    source_url: (value.source_url ?? null) as string | null,
+    source_reference: (value.source_reference ?? null) as string | null,
+    authorization_confirmed_by_boyi: value.authorization_confirmed_by_boyi === true,
+    third_party_auto_fetched: value.third_party_auto_fetched === true,
+    boyi_authorization_effective: value.boyi_authorization_effective === true,
+    redistribution_authorization_evidence: legacyDisplay,
+    redistribution_allowed: redistribution.status === 'allowed',
+    redistribution_evidence: redistribution.evidence,
+    redistribution_status: redistribution.status,
+    metadata: isPlainObject(value.metadata) ? value.metadata : {}
+  };
 }
 
 function capturedSourceFromRow(row: SourceRow): CapturedSource {
@@ -222,7 +254,8 @@ function sourceFromRow(row: SourceRow): SourceResponse {
 }
 
 function snapshotFromRow(row: SnapshotRow): SourceSnapshotResponse {
-  if (!isCompleteCapturedSource(row.captured_source)) {
+  const capturedSource = capturedSourceFromStored(row.captured_source);
+  if (!capturedSource) {
     throw unmappableValueError(
       'captured_source',
       `source_snapshot ${row.id} has no complete frozen captured_source object in source_snapshots.captured_source; ` +
@@ -236,7 +269,7 @@ function snapshotFromRow(row: SnapshotRow): SourceSnapshotResponse {
     raw_text: row.raw_content,
     content_sha256: row.content_sha256,
     byte_length: Number(row.byte_length),
-    captured_source: row.captured_source,
+    captured_source: capturedSource,
     created_at: toIsoTimestamp(row.created_at)
   };
 }
@@ -331,12 +364,15 @@ export async function createSource(pool: Pool, rawBody: unknown): Promise<{
       };
     }
   } else if (hasLegacyEvidence) {
-    const legacyEvidence =
-      optionalNullableString(body, 'redistribution_authorization_evidence', { maxLength: 2000 }) ??
-      null;
-    if (legacyEvidence !== null) {
-      // Legacy non-empty string preserved as allowed canonical evidence.
-      redistributionEvidence = { reference: legacyEvidence, allows_redistribution: true };
+    const legacyValue = body.redistribution_authorization_evidence;
+    if (legacyValue !== null && legacyValue !== undefined) {
+      // DBA ruling: new writes store only canonical C object or {}; legacy
+      // read-only string must never be inferred as allowed/denied on write.
+      invalidField(
+        'redistribution_authorization_evidence',
+        'Legacy redistribution_authorization_evidence string is read-only/deprecated for new writes; use canonical redistribution_evidence {reference, allows_redistribution} or null',
+        'legacy_field_not_writable'
+      );
     }
   }
   const metadata = optionalObject(body, 'metadata');

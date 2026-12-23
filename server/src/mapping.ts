@@ -87,28 +87,26 @@ export interface UnpackedRedistributionEvidence {
 }
 
 export function packRedistributionEvidence(evidence: RedistributionEvidence | null): string {
+  // New writes store only canonical C object or {} for null (never JSON string/null wrapper).
   return JSON.stringify(evidence ?? {});
 }
 
+/**
+ * DBA-approved fail-closed read rules:
+ * - {} / JSON null / SQL NULL -> no evidence, not_evaluated
+ * - valid C object {reference non-empty<=2000, allows_redistribution boolean}
+ *   -> allowed/denied
+ * - any legacy JSON string (even non-empty) -> no evidence, not_evaluated,
+ *   original string preserved only as legacy display reference
+ * - malformed object/array/number/boolean/unknown keys -> no evidence,
+ *   not_evaluated (no throw, no crash, never infer allowed/denied)
+ */
 export function unpackRedistributionEvidence(raw: unknown): UnpackedRedistributionEvidence {
   if (raw === null || raw === undefined) {
     return { evidence: null, status: 'not_evaluated', legacy_reference: null };
   }
   if (typeof raw === 'string') {
-    if (raw.trim().length === 0) {
-      return { evidence: null, status: 'not_evaluated', legacy_reference: null };
-    }
-    if (raw.length > 2000) {
-      throw unmappableValueError(
-        'redistribution_authorization_evidence',
-        'Legacy redistribution evidence reference exceeds 2000 characters'
-      );
-    }
-    const legacyEvidence: RedistributionEvidence = {
-      reference: raw,
-      allows_redistribution: true
-    };
-    return { evidence: legacyEvidence, status: 'allowed', legacy_reference: raw };
+    return { evidence: null, status: 'not_evaluated', legacy_reference: raw };
   }
   if (isPlainObject(raw)) {
     if (Object.keys(raw).length === 0) {
@@ -135,10 +133,7 @@ export function unpackRedistributionEvidence(raw: unknown): UnpackedRedistributi
       };
     }
   }
-  throw unmappableValueError(
-    'redistribution_authorization_evidence',
-    'sources.redistribution_evidence contains an unsupported object shape; expected {reference, allows_redistribution} or legacy string/null/{}'
-  );
+  return { evidence: null, status: 'not_evaluated', legacy_reference: null };
 }
 
 // ---------------------------------------------------------------------------

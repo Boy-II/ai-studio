@@ -203,11 +203,23 @@ function resolveItem(
       `snapshot ${snapshot.id} does not belong to source ${source.id}`
     );
   }
-  const thirdParty = source.third_party_auto_fetched === true;
+  // Eligibility and redistribution are taken from the immutable frozen snapshot
+  // captured_source (same semantics as C AnalysisService snapshot copies), never
+  // reconstructed from the mutable sources row.
+  const captured = snapshot.captured_source;
+  if (captured.source_id !== source.id) {
+    throw requestError(
+      422,
+      'snapshot_source_mismatch',
+      'snapshot_id',
+      `snapshot captured_source source_id does not match source ${source.id}`
+    );
+  }
+  const thirdParty = captured.third_party_auto_fetched === true;
   // B raw authorization_confirmed_by_boyi=true for third-party material must NOT
   // become C self_confirmed=true. Third-party self confirmation is always false;
   // eligibility is derived from acquisition_mode + self_confirmed (C 022d83d).
-  if (thirdParty && source.boyi_authorization_effective) {
+  if (thirdParty && captured.boyi_authorization_effective) {
     throw requestError(
       422,
       'authorization_inheritance_forbidden',
@@ -215,13 +227,13 @@ function resolveItem(
       'Third-party auto-fetched material cannot inherit personal authorization confirmation'
     );
   }
-  const selfConfirmed = thirdParty ? false : source.boyi_authorization_effective === true;
+  const selfConfirmed = thirdParty ? false : captured.boyi_authorization_effective === true;
   const eligibleLocal = true;
   const eligibleCloud = thirdParty ? true : selfConfirmed;
   const eligibility: SubmissionEligibility = {
     selected_local_endpoint_send_eligible: eligibleLocal,
     selected_cloud_endpoint_send_eligible: eligibleCloud,
-    redistribution_status: source.redistribution_status
+    redistribution_status: captured.redistribution_status
   };
   return { ...item, source, snapshot, eligibility };
 }

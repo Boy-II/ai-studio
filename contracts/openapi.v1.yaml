@@ -15,11 +15,15 @@ info:
     B creates a character with default_costume_version_id NULL, links the costume via character_costumes, then
     PATCHes the default; a direct characters INSERT with non-NULL default only accepts a global costume.
     Scene instance updates reject id, scene_id, character_id and created_at (updated_at is service/trigger-managed).
-    Canonical redistribution evidence aligns C 022d83d: {reference, allows_redistribution} | null;
-    redistribution_status is allowed|denied|not_evaluated ({} / null -> not_evaluated) and never changes
-    selected_local/cloud_endpoint_send_eligible (eligibility follows C 022d83d acquisition_mode + self_confirmed;
-    third-party auto-fetched is local+cloud eligible with self_confirmed=false and never inherits personal confirmation
-    or redistribution; legacy string redistribution_authorization_evidence is still accepted/returned).
+    Canonical redistribution evidence aligns C 022d83d and DBA ruling: new writes store only
+    {reference (non-empty<=2000), allows_redistribution (boolean)} or {} for null in sources.redistribution_evidence;
+    invalid objects/unknown keys/missing fields return 400 and write nothing; no JSON string/wrapper is written.
+    redistribution_status is allowed|denied|not_evaluated and never changes selected_local/cloud_endpoint_send_eligible
+    (eligibility follows C 022d83d acquisition_mode + self_confirmed; third-party auto-fetched is local+cloud eligible
+    with self_confirmed=false and never inherits personal confirmation or redistribution). Reads fail closed:
+    {}/JSON null/SQL NULL/legacy JSON string/malformed values -> redistribution_evidence=null, redistribution_status=
+    not_evaluated (legacy string raw text may remain in deprecated redistribution_authorization_evidence for display;
+    deprecated redistribution_allowed is true only when status=="allowed"). Old frozen snapshots are not rewritten.
     POST /api/v1/analysis/submissions sends only to configured loopback stubs, per eligible item, with minimal payload
     (no authorization/redistribution/metadata/credentials); blocked cloud items make zero endpoint calls with no fallback.
 
@@ -1075,17 +1079,18 @@ components:
           description: True only when authorization_confirmed_by_boyi and not third_party_auto_fetched.
         redistribution_authorization_evidence:
           type: [string, 'null']
-          description: Legacy string alias of redistribution_evidence.reference; null for no evidence.
+          description: Deprecated read/display compatibility only; canonical reference for C object, raw legacy string for legacy JSON string rows, null for no/malformed evidence; never used to infer allowed.
         redistribution_allowed:
           type: boolean
-          description: True only when redistribution_status is allowed; explicitly false for denied and not_evaluated.
+          description: Deprecated boolean; strictly derived as redistribution_status == "allowed"; legacy string/malformed/not_evaluated/denied are false.
         redistribution_evidence:
           oneOf:
             - $ref: '#/components/schemas/RedistributionEvidence'
             - type: 'null'
+          description: Canonical C evidence; null for no evidence, legacy JSON string, or malformed stored values (fail-closed, no inference).
         redistribution_status:
           $ref: '#/components/schemas/RedistributionStatus'
-          description: Derived only from separate evidence; never inherited from personal confirmation and never affects endpoint send eligibility.
+          description: Derived only from separate canonical evidence; never inherited from personal confirmation and never affects endpoint send eligibility.
         metadata:
           type: object
     Source:
@@ -1131,17 +1136,18 @@ components:
           type: boolean
         redistribution_authorization_evidence:
           type: [string, 'null']
-          description: Legacy string alias of redistribution_evidence.reference; null for no evidence.
+          description: Deprecated read/display compatibility only; canonical reference for C object, raw legacy string for legacy JSON string rows, null for no/malformed evidence; never used to infer allowed.
         redistribution_allowed:
           type: boolean
-          description: True only when redistribution_status is allowed; explicitly false for denied and not_evaluated.
+          description: Deprecated boolean; strictly derived as redistribution_status == "allowed"; legacy string/malformed/not_evaluated/denied are false.
         redistribution_evidence:
           oneOf:
             - $ref: '#/components/schemas/RedistributionEvidence'
             - type: 'null'
+          description: Canonical C evidence; null for no evidence, legacy JSON string, or malformed stored values (fail-closed, no inference).
         redistribution_status:
           $ref: '#/components/schemas/RedistributionStatus'
-          description: Derived only from separate evidence; never inherited from personal confirmation and never affects endpoint send eligibility.
+          description: Derived only from separate canonical evidence; never inherited from personal confirmation and never affects endpoint send eligibility.
         metadata:
           type: object
         snapshot_count:
@@ -1176,12 +1182,12 @@ components:
           default: false
         redistribution_authorization_evidence:
           type: [string, 'null']
-          description: Legacy string input compatibility (non-empty string maps to allowed evidence with reference=string); use redistribution_evidence for canonical shape. Provide only one of the two.
+          description: Deprecated legacy field; non-null string new writes are rejected 400 (legacy_field_not_writable). Only null accepted as no evidence; use canonical redistribution_evidence.
         redistribution_evidence:
           oneOf:
             - $ref: '#/components/schemas/RedistributionEvidence'
             - type: 'null'
-          description: Canonical C-aligned evidence object, or null for not_evaluated. Independent from authorization_confirmed_by_boyi and endpoint eligibility.
+          description: Canonical C-aligned evidence object; null/omitted stored as JSONB {} (not_evaluated). Unknown keys/missing fields/wrong types return 400 and write nothing. Independent from authorization_confirmed_by_boyi and endpoint eligibility.
         metadata:
           type: object
         raw_text:
