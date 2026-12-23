@@ -489,8 +489,6 @@ describe('source preservation API', () => {
       'https：//evil.example/p',
       'ｊａｖａｓｃｒｉｐｔ:alert(1)',
       'ｈｔｔｐｓ：//evil.example/p',
-      'Note: §3',
-      'Note：§3',
       'token＝abc',
       'sk-proj-abc123',
       '角色＆設定',
@@ -526,6 +524,30 @@ describe('source preservation API', () => {
       "SELECT count(*)::int AS count FROM sources WHERE title LIKE 'R1-B1 安全反例 %'"
     );
     assert.equal(badRows.rows[0].count, 0);
+
+    // No generic ASCII-scheme-prefix rejection: Chinese/ASCII labels such as
+    // Note: §3 / Note：§3 / MOSS：官方 remain safe plain references and are not
+    // interpreted as schemes (only dangerous schemes/uncleaned URLs are blocked).
+    for (const allowedLabel of ['Note: §3', 'Note：§3', 'MOSS：官方']) {
+      const title = `R1-B1 安全標籤 ${allowedLabel}`;
+      const labelResponse = await request(server.baseUrl, 'POST', '/api/v1/sources', {
+        title,
+        category: 'official_skill',
+        provider: '柏毅',
+        source_reference: allowedLabel,
+        raw_text: '安全標籤原文'
+      });
+      assert.equal(labelResponse.status, 201, `${allowedLabel}: ${labelResponse.text}`);
+      assert.equal(labelResponse.json.source.source_reference, allowedLabel);
+      assert.equal(labelResponse.json.snapshot.captured_source.source_reference, allowedLabel);
+      const fetchedLabel = await request(
+        server.baseUrl,
+        'GET',
+        `/api/v1/source_snapshots/${labelResponse.json.snapshot.id}`
+      );
+      assert.equal(fetchedLabel.status, 200);
+      assert.equal(fetchedLabel.json.captured_source.source_reference, allowedLabel);
+    }
 
     const embeddedReference = '參見 https://u:p@h/ref?token=seg-token-1&ok=1，後續《說明》';
     const embeddedExpected = '參見 https://h/ref?ok=1，後續《說明》';

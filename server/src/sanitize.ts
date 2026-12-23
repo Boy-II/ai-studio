@@ -22,7 +22,6 @@ const SAFE_PLAIN_REFERENCE_PATTERN =
 
 const ALLOWED_URL_PROTOCOLS = new Set(['http:', 'https:']);
 const WHOLE_URI_PATTERN = /^[a-zA-Z][a-zA-Z0-9+.-]*:[^\s]*$/;
-const SCHEME_PREFIX_PATTERN = /^[A-Za-z][A-Za-z0-9+.-]*[:：]/;
 /** Stop embedded URL matching at fullwidth punctuation so trailing text is preserved. */
 const EMBEDDED_URL_TEST =
   /[a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^\s，。、：；「」『』《》〈〉（）！？—…・]+/;
@@ -202,27 +201,18 @@ export function sanitizeUrl(raw: string, field: string): string {
  *   = ? & % < > ; control, quotes... are rejected) and contain no
  *   Bearer/token/sk-like credential pattern, sensitive assignment
  *   (token=, www.h.com/?token=x), or dangerous scheme; otherwise 400 invalid_url.
- *   Scheme-like prefixes are rejected after NFKC/decoding (fullwidth colon or
- *   fullwidth ASCII letters such as javascript：/ｊａｖａｓｃｒｉｐｔ:/https：//...)
- *   except genuine raw ASCII http(s) URLs handled by sanitizeUrl. The original
- *   raw string is returned unchanged for accepted references.
+ *   Normalized/decoded dangerous schemes (javascript/data/file/ftp/vbscript,
+ *   including fullwidth colon or fullwidth ASCII letters) and uncleaned
+ *   scheme-with-slashes URLs (e.g. https：//... / ｈｔｔｐｓ://...) are rejected;
+ *   normalized forms are only used for safety checks, never for storage.
+ *   Plain Chinese labels such as 作者：某某 / Note：§3 / MOSS：官方 are NOT
+ *   mistaken for schemes. The original raw string is returned unchanged.
  */
 export function sanitizeSourceReference(raw: string, field = 'source_reference'): string {
   const trimmed = raw.trim();
   // Genuine ASCII whole http(s) URL (protocol enforced by sanitizeUrl).
   if (WHOLE_URI_PATTERN.test(trimmed)) {
     return sanitizeUrl(trimmed, field);
-  }
-  // R1-B1: any other scheme-like plain prefix (ASCII/fullwidth colon, or
-  // fullwidth ASCII letters normalized by NFKC) is rejected fail-closed.
-  for (const variant of checkVariants(trimmed)) {
-    if (SCHEME_PREFIX_PATTERN.test(variant.trim())) {
-      invalidField(
-        field,
-        'Reference must not start with a URL scheme (use a genuine ASCII http/https URL)',
-        'invalid_url'
-      );
-    }
   }
   if (EMBEDDED_URL_TEST.test(raw)) {
     const segments: string[] = [];
