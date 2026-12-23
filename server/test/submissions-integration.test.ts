@@ -825,13 +825,16 @@ describe('analysis submissions B+C+PG+loopback stub integration', () => {
       title: 'submission-credential-url',
       category: 'personal_prompt',
       provider: '柏毅',
-      source_url: 'https://u:p@h/x?api_key=sk-1&token=t&ok=1#access_token=z',
-      source_reference: 'https://u:p@h/ref?api_key=sk-1&token=t&ok=1#access_token=z',
+      source_url:
+        'https://u:p@h/probe?API_KEY=sk-upper-1&%2574oken=dbl-token-1&a=1%3Btoken%3Dsemi-token-1&ok=1#frag-secret-1',
+      source_reference:
+        'https://u:p@h/ref?%2574oken=dbl-ref-token-1&a=1%3Btoken%3Dsemi-ref-token-1&ok=1#ref-frag-secret-1',
       raw_text: '必要素材-credential-url'
     });
     assert.equal(created.status, 201, created.text);
-    assert.equal(created.json.source.source_url, 'https://h/x?ok=1');
-    assert.equal(created.json.snapshot.captured_source.source_url, 'https://h/x?ok=1');
+    assert.equal(created.json.source.source_url, 'https://h/probe?ok=1');
+    assert.equal(created.json.source.source_reference, 'https://h/ref?ok=1');
+    assert.equal(created.json.snapshot.captured_source.source_url, 'https://h/probe?ok=1');
 
     const submitted = await request(server.baseUrl, 'POST', '/api/v1/analysis/submissions', {
       endpoint_kind: 'local',
@@ -848,9 +851,22 @@ describe('analysis submissions B+C+PG+loopback stub integration', () => {
     assert.equal(submitted.json.sent_count, 1);
     assert.equal(localStub.requests.length, 1);
     const rawPayload = localStub.requests[0]!.rawBody;
-    for (const secret of ['sk-1', 'u:p', 'access_token', 'token=t', 'token=', 'api_key']) {
+    for (const secret of [
+      'sk-upper-1',
+      'dbl-token-1',
+      'semi-token-1',
+      'frag-secret-1',
+      'dbl-ref-token-1',
+      'semi-ref-token-1',
+      'ref-frag-secret-1',
+      'u:p',
+      'access_token',
+      'token=',
+      'api_key'
+    ]) {
       assert.equal(rawPayload.includes(secret), false, `submission payload must not contain ${secret}`);
       assert.equal(submitted.text.includes(secret), false, `submission response must not contain ${secret}`);
+      assert.equal(created.text.includes(secret), false, `create response must not contain ${secret}`);
     }
     assert.equal('source_url' in localStub.requests[0]!.body, false);
     assert.equal('source_reference' in localStub.requests[0]!.body, false);

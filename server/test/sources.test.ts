@@ -150,6 +150,205 @@ describe('source preservation API', () => {
     assert.equal(plain.json.source.source_reference, 'MOSS 官方海報排版說明 §14');
   });
 
+  it('N2 probe: strips extended/encoded/semicolon credentials from URLs and embedded references, preserving safe params', async () => {
+    const rawUrl =
+      'https://u:p@h/probe?API_KEY=sk-upper-1&ToKeN=tenant-token-1&access=access-val-1' +
+      '&sid=sid-val-1&PHPSESSID=php-sess-1&jwt=jwt-val-1&pwd=pwd-val-1&bearer=bearer-val-1' +
+      '&X-Amz-Credential=amz-cred-1&X-Amz-Signature=amz-sig-1&%74oken=enc-token-1' +
+      '&%2574oken=dbl-token-1&a=1%3Btoken%3Dsemi-token-1&safe_ok=1&ok=1&ok=2#frag-secret-1';
+    const rawReference =
+      'https://u:p@h/ref?%2574oken=dbl-ref-token-1&a=1%3Btoken%3Dsemi-ref-token-1' +
+      '&safe_ok=1&ok=1&ok=2#ref-frag-secret-1';
+    const created = await request(server.baseUrl, 'POST', '/api/v1/sources', {
+      title: 'N2 探針 URL',
+      category: 'personal_prompt',
+      provider: '柏毅',
+      source_url: rawUrl,
+      source_reference: rawReference,
+      raw_text: 'N2 探針原文'
+    });
+    assert.equal(created.status, 201, created.text);
+    const { source, snapshot } = created.json;
+    assert.equal(source.source_url, 'https://h/probe?safe_ok=1&ok=1&ok=2');
+    assert.equal(source.source_reference, 'https://h/ref?safe_ok=1&ok=1&ok=2');
+    assert.equal(snapshot.captured_source.source_url, 'https://h/probe?safe_ok=1&ok=1&ok=2');
+    assert.equal(snapshot.captured_source.source_reference, 'https://h/ref?safe_ok=1&ok=1&ok=2');
+
+    const secrets = [
+      'u:p',
+      'sk-upper-1',
+      'tenant-token-1',
+      'access-val-1',
+      'sid-val-1',
+      'php-sess-1',
+      'jwt-val-1',
+      'pwd-val-1',
+      'bearer-val-1',
+      'amz-cred-1',
+      'amz-sig-1',
+      'enc-token-1',
+      'dbl-token-1',
+      'semi-token-1',
+      'frag-secret-1',
+      'dbl-ref-token-1',
+      'semi-ref-token-1',
+      'ref-frag-secret-1',
+      'api_key',
+      'PHPSESSID',
+      'X-Amz-Credential',
+      'X-Amz-Signature'
+    ];
+    const assertNoSecrets = (text: string, label: string): void => {
+      for (const secret of secrets) {
+        assert.equal(text.includes(secret), false, `${label} must not contain ${secret}`);
+      }
+    };
+    assertNoSecrets(created.text, 'N2 POST response');
+    const sourceRow = await server.api.db.query(
+      'SELECT source_url, source_reference FROM sources WHERE id = $1::uuid',
+      [source.id]
+    );
+    assert.equal(sourceRow.rows[0].source_url, 'https://h/probe?safe_ok=1&ok=1&ok=2');
+    assert.equal(sourceRow.rows[0].source_reference, 'https://h/ref?safe_ok=1&ok=1&ok=2');
+    const snapshotRow = await server.api.db.query(
+      'SELECT captured_source::text AS captured FROM source_snapshots WHERE id = $1::uuid',
+      [snapshot.id]
+    );
+    assertNoSecrets(snapshotRow.rows[0].captured, 'N2 stored captured_source');
+    const fetched = await request(server.baseUrl, 'GET', `/api/v1/sources/${source.id}`);
+    assert.equal(fetched.status, 200);
+    assertNoSecrets(fetched.text, 'N2 GET source');
+    const snap = await request(server.baseUrl, 'GET', `/api/v1/source_snapshots/${snapshot.id}`);
+    assert.equal(snap.status, 200);
+    assertNoSecrets(snap.text, 'N2 GET snapshot');
+    const snapList = await request(
+      server.baseUrl,
+      'GET',
+      `/api/v1/sources/${source.id}/snapshots`
+    );
+    assert.equal(snapList.status, 200);
+    assertNoSecrets(snapList.text, 'N2 GET snapshot list');
+    const list = await request(server.baseUrl, 'GET', '/api/v1/sources?limit=500');
+    assert.equal(list.status, 200);
+    assertNoSecrets(list.text, 'N2 GET source list');
+
+    const embedded = await request(server.baseUrl, 'POST', '/api/v1/sources', {
+      title: 'N2 內嵌 URL 參考',
+      category: 'official_skill',
+      provider: '柏毅',
+      source_reference: '參見 https://u:p@h/ref?token=embedded-secret-1&ok=1#embedded-frag-1',
+      raw_text: '內嵌參考原文'
+    });
+    assert.equal(embedded.status, 201, embedded.text);
+    assert.equal(embedded.json.source.source_reference, '參見 https://h/ref?ok=1');
+    assert.equal(
+      embedded.json.snapshot.captured_source.source_reference,
+      '參見 https://h/ref?ok=1'
+    );
+    for (const secret of ['u:p', 'embedded-secret-1', 'token=', 'embedded-frag-1']) {
+      assert.equal(embedded.text.includes(secret), false);
+    }
+    assert.equal(
+      (await server.api.db.query('SELECT count(*)::int AS count FROM sources WHERE title = $1', [
+        'N2 內嵌 URL 參考'
+      ])).rows[0].count,
+      1
+    );
+
+    for (const normalRef of ['Note: §3', 'ok=1/x=1', 'a=1;ok=2']) {
+      const plain = await request(server.baseUrl, 'POST', '/api/v1/sources', {
+        title: `N2 正常參考 ${normalRef}`,
+        category: 'personal_prompt',
+        provider: '柏毅',
+        source_reference: normalRef,
+        raw_text: '正常參考原文'
+      });
+      assert.equal(plain.status, 201, plain.text);
+      assert.equal(plain.json.source.source_reference, normalRef);
+      assert.equal(plain.json.snapshot.captured_source.source_reference, normalRef);
+    }
+  });
+
+  it('N2 probe: rejects non-http(s) schemes and plain-reference credential patterns with 400 invalid_url and writes nothing', async () => {
+    const before = await server.api.db.query(
+      `SELECT
+         (SELECT count(*)::int FROM sources) AS sources,
+         (SELECT count(*)::int FROM source_snapshots) AS snapshots`
+    );
+    const badUrls = [
+      'javascript:alert(1)',
+      'data:text/html,<script>alert(1)</script>',
+      'file:///etc/passwd',
+      'ftp://u:p@h/file?token=ftp-secret-1',
+      'foo://bar/baz?x=1',
+      'foo:bar',
+      'mailto:user@example.com',
+      'javascript:alert(1)//',
+      'https://u:p@'
+    ];
+    for (const [index, value] of badUrls.entries()) {
+      const title = `N2 bad-url-${index}`;
+      const response = await request(server.baseUrl, 'POST', '/api/v1/sources', {
+        title,
+        category: 'personal_prompt',
+        provider: '柏毅',
+        source_url: value,
+        raw_text: '不應寫入'
+      });
+      assert.equal(response.status, 400, `${value}: ${response.text}`);
+      assert.equal(response.json.error.code, 'validation_error');
+      assert.equal(response.json.error.details[0].field, 'source_url');
+      assert.equal(response.json.error.details[0].code, 'invalid_url');
+      assert.equal(response.text.includes('ftp-secret-1'), false);
+    }
+
+    const badReferences = [
+      'token=abc',
+      'Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig',
+      'www.h.com/?token=x',
+      'token%3Dabc',
+      'token%253Dabc',
+      'a=1;token=x',
+      'x=1&PHPSESSID=php-sess-9',
+      'X-Amz-Credential=amz-cred-9',
+      'access=access-9',
+      'jwt=jwt-9',
+      'pwd=pwd-9',
+      '?sid=sid-9',
+      'see javascript:alert(1)',
+      'see https://u:p@',
+      'Bearer bare-token'
+    ];
+    for (const [index, value] of badReferences.entries()) {
+      const title = `N2 bad-ref-${index}`;
+      const response = await request(server.baseUrl, 'POST', '/api/v1/sources', {
+        title,
+        category: 'personal_prompt',
+        provider: '柏毅',
+        source_reference: value,
+        raw_text: '不應寫入'
+      });
+      assert.equal(response.status, 400, `${value}: ${response.text}`);
+      assert.equal(response.json.error.code, 'validation_error');
+      assert.equal(response.json.error.details[0].field, 'source_reference');
+      assert.equal(response.json.error.details[0].code, 'invalid_url');
+      for (const secret of ['bearer', 'token=', 'token%3D', 'amz-cred-9', 'php-sess-9']) {
+        assert.equal(response.text.includes(secret), false, `${value} response leaked ${secret}`);
+      }
+    }
+
+    const after = await server.api.db.query(
+      `SELECT
+         (SELECT count(*)::int FROM sources) AS sources,
+         (SELECT count(*)::int FROM source_snapshots) AS snapshots`
+    );
+    assert.deepEqual(after.rows[0], before.rows[0]);
+    const badRows = await server.api.db.query(
+      "SELECT count(*)::int AS count FROM sources WHERE title LIKE 'N2 bad-%'"
+    );
+    assert.equal(badRows.rows[0].count, 0);
+  });
+
   it('rejects unparseable source_url or URL-like source_reference with 400 and writes nothing', async () => {
     const before = await server.api.db.query(
       `SELECT

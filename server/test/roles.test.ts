@@ -181,6 +181,86 @@ describe('least-privilege database roles and startup guard (G blocker 5)', () =>
     console.log('[roles] DBA provisioning contract verified: owner/app/approver separation, exact app allowlist, governance rights only approver');
   });
 
+  it('startup guard rejects owner/approver membership, CREATEROLE/CREATEDB and schema CREATE (N4 negative cases)', async () => {
+    const roles = testRoles();
+    const host = process.env.AI_STUDIO_TEST_PGHOST as string;
+    const port = Number(process.env.AI_STUDIO_TEST_PGPORT);
+    const database = String(server.databaseConfig.database);
+    const superPool = new Pool({ host, port, user: roles.adminRole, database });
+    const baseRole = 'ai_studio_n4_base';
+    const negativeRoles: Array<{ name: string; grantSql: string; expected: RegExp }> = [
+      {
+        name: 'ai_studio_n4_owner_member',
+        grantSql: `GRANT ai_studio_owner TO ai_studio_n4_owner_member`,
+        expected: /member of ai_studio_owner/
+      },
+      {
+        name: 'ai_studio_n4_approver_member',
+        grantSql: `GRANT ai_studio_approver TO ai_studio_n4_approver_member`,
+        expected: /member of ai_studio_approver/
+      },
+      {
+        name: 'ai_studio_n4_createrole',
+        grantSql: `ALTER ROLE ai_studio_n4_createrole CREATEROLE`,
+        expected: /rolcreaterole=true/
+      },
+      {
+        name: 'ai_studio_n4_createdb',
+        grantSql: `ALTER ROLE ai_studio_n4_createdb CREATEDB`,
+        expected: /rolcreatedb=true/
+      },
+      {
+        name: 'ai_studio_n4_schema_create',
+        grantSql: `GRANT CREATE ON SCHEMA public TO ai_studio_n4_schema_create`,
+        expected: /has CREATE privilege on schema public/
+      }
+    ];
+    try {
+      for (const roleName of [baseRole, ...negativeRoles.map((entry) => entry.name)]) {
+        await superPool.query(
+          `CREATE ROLE ${roleName} LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE`
+        );
+        await superPool.query(`GRANT CONNECT ON DATABASE "${database}" TO ${roleName}`);
+        await superPool.query(`GRANT USAGE ON SCHEMA public TO ${roleName}`);
+      }
+      for (const entry of negativeRoles) {
+        await superPool.query(entry.grantSql);
+      }
+
+      const basePool = new Pool({ host, port, user: baseRole, database });
+      try {
+        await assert.doesNotReject(
+          assertLeastPrivilegeDatabaseRole(basePool),
+          'baseline temporary app-like role without forbidden privilege must pass'
+        );
+        console.log(`[roles] N4 baseline role ${baseRole} accepted by startup guard`);
+      } finally {
+        await basePool.end();
+      }
+
+      for (const entry of negativeRoles) {
+        const pool = new Pool({ host, port, user: entry.name, database });
+        try {
+          await assert.rejects(
+            assertLeastPrivilegeDatabaseRole(pool),
+            (error: any) => {
+              assert.match(error.message, /Refusing to start/);
+              assert.match(error.message, entry.expected);
+              console.log(`[roles] N4 startup guard rejected ${entry.name}: ${error.message}`);
+              return true;
+            }
+          );
+        } finally {
+          await pool.end();
+        }
+      }
+      // The real application role continues to pass the strengthened guard.
+      await assert.doesNotReject(assertLeastPrivilegeDatabaseRole(server.api.pool));
+    } finally {
+      await superPool.end();
+    }
+  });
+
   it('startup guard refuses superuser and table-owner roles with clear errors', async () => {
     await assert.doesNotReject(assertLeastPrivilegeDatabaseRole(server.api.pool));
     const roles = testRoles();

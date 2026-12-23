@@ -213,6 +213,14 @@ describe('OpenAPI contract', () => {
       JSON.stringify(document.paths['/api/v1/rules/{rule_id}/reject']),
       /AI_STUDIO_APPROVER_DATABASE_URL/
     );
+    assert.match(
+      JSON.stringify(document.paths['/api/v1/rules/{rule_id}/reject']),
+      /Authorization: Bearer/
+    );
+    assert.match(
+      JSON.stringify(document.paths['/api/v1/vocabulary-batches/{batch_id}/rollback']),
+      /Authorization: Bearer/
+    );
   });
 
   it('live errors use the unified B error envelope with details array', async () => {

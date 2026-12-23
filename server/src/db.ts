@@ -38,11 +38,21 @@ export async function assertLeastPrivilegeDatabaseRole(
     rolname: string;
     rolsuper: boolean;
     rolbypassrls: boolean;
+    rolcreaterole: boolean;
+    rolcreatedb: boolean;
+    is_owner_member: boolean;
+    is_approver_member: boolean;
+    can_create_public: boolean;
     owns_public_relations: boolean;
   }>(`
     SELECT r.rolname,
            r.rolsuper,
            r.rolbypassrls,
+           r.rolcreaterole,
+           r.rolcreatedb,
+           pg_has_role(current_user, 'ai_studio_owner', 'MEMBER') AS is_owner_member,
+           pg_has_role(current_user, 'ai_studio_approver', 'MEMBER') AS is_approver_member,
+           has_schema_privilege(current_user, 'public', 'CREATE') AS can_create_public,
            EXISTS (
              SELECT 1
              FROM pg_class c
@@ -63,14 +73,22 @@ export async function assertLeastPrivilegeDatabaseRole(
   const violations: string[] = [];
   if (role.rolsuper) violations.push('rolsuper=true (superuser)');
   if (role.rolbypassrls) violations.push('rolbypassrls=true (RLS bypass)');
+  if (role.rolcreaterole) violations.push('rolcreaterole=true');
+  if (role.rolcreatedb) violations.push('rolcreatedb=true');
+  if (role.is_owner_member) violations.push('member of ai_studio_owner');
+  if (role.is_approver_member) violations.push('member of ai_studio_approver');
+  if (role.can_create_public) violations.push('has CREATE privilege on schema public');
   if (role.owns_public_relations) {
     violations.push('owns public-schema tables/relations (migration owner)');
   }
   if (violations.length > 0) {
     throw new Error(
       `Refusing to start: database role '${role.rolname}' is not a least-privilege application role ` +
-        `(${violations.join('; ')}). Use a dedicated non-superuser, NOBYPASSRLS application role ` +
-        'that owns no tables (e.g. ai_studio_app), and run migrations as ai_studio_owner.'
+        `(${violations.join('; ')}). Use a dedicated non-superuser, NOBYPASSRLS, NOCREATEROLE, ` +
+        'NOCREATEDB application role that owns no tables and has no CREATE on schema public, ' +
+        'is not a member of ai_studio_owner or ai_studio_approver, and owns no tables ' +
+        '(e.g. ai_studio_app); run migrations as ai_studio_owner and governance as the separate ' +
+        'AI_STUDIO_APPROVER_DATABASE_URL identity.'
     );
   }
 }

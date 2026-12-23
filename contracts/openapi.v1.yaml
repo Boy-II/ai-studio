@@ -1471,15 +1471,23 @@ components:
         source_url:
           type: [string, 'null']
           description: |
-            Optional URL. Sanitized before any persistence/response: userinfo removed, fragment removed,
-            and query parameters whose name matches /(key|token|sig|signature|secret|password|auth|session|cookie|code)/i
-            removed (non-sensitive params such as ok=1 preserved). Unparseable URL returns 400 validation_error
-            with details[].code=invalid_url and writes nothing. Sanitized value is frozen into captured_source.
+            Optional http(s) URL only. Non-http schemes (javascript:, data:, file:, ftp:, foo:, mailto:, etc.)
+            and unparseable URLs return 400 validation_error with details[].code=invalid_url and write nothing.
+            Sanitized before any persistence/response: userinfo removed, fragment removed, and query parameters
+            whose decoded (including repeated percent-encoding such as %74oken/%2574oken) name matches
+            /(key|token|sig|secret|passw|pwd|auth|session|sess|sid|cookie|code|jwt|bearer|credential|access)/i
+            removed; each value is also split on ';' and the whole parameter is dropped if any segment contains a
+            sensitive key=value or Bearer token (safe params such as ok=1/x=1 preserved; duplicates handled).
+            Sanitized value is frozen into captured_source; POST/GET/list/snapshot responses never contain secrets.
         source_reference:
           type: [string, 'null']
           description: |
-            Optional reference string; plain references are preserved. URL-like references (whole value or
-            embedded scheme:// URLs) use the same sanitization/rejection rules as source_url (invalid_url 400).
+            Optional reference string. Whole/non-URL references: normal plain text (e.g. Note: §3, ok=1/x=1,
+            a=1;ok=2) is preserved; references containing credential patterns (Bearer tokens, token=abc,
+            token%3Dabc, token%253Dabc, www.h.com/?token=x, X-Amz-Credential=..., etc.) or dangerous schemes
+            (javascript:/data:/file:/ftp:/foo:/mailto:) return 400 validation_error details[].code=invalid_url.
+            URL-like http(s) values and embedded http(s) URLs are sanitized with source_url rules; embedded
+            unparseable or non-http(s) URLs are rejected 400 invalid_url. Sanitized/frozen in captured_source.
         authorization_confirmed_by_boyi:
           type: boolean
           default: false
