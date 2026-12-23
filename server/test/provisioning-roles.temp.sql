@@ -40,9 +40,32 @@ ALTER ROLE ai_studio_approver NOLOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREAT
 -- Separation of duties: app is never a member of owner/approver; approver is not a member
 -- of owner. Deployment grants ai_studio_approver TO specific approver login roles separately;
 -- never grant ai_studio_approver TO ai_studio_app by default.
-REVOKE ai_studio_owner, ai_studio_approver FROM ai_studio_app;
-REVOKE ai_studio_owner FROM ai_studio_approver;
-REVOKE ai_studio_app FROM ai_studio_owner, ai_studio_approver;
+DO $separation$
+DECLARE
+  grp text;
+  mbr text;
+BEGIN
+  FOR grp, mbr IN
+    SELECT * FROM (VALUES
+      ('ai_studio_owner', 'ai_studio_app'),
+      ('ai_studio_approver', 'ai_studio_app'),
+      ('ai_studio_owner', 'ai_studio_approver'),
+      ('ai_studio_app', 'ai_studio_owner'),
+      ('ai_studio_app', 'ai_studio_approver')
+    ) AS pairs(role_name, member_name)
+  LOOP
+    IF EXISTS (
+      SELECT 1
+      FROM pg_catalog.pg_auth_members am
+      JOIN pg_catalog.pg_roles r ON r.oid = am.roleid
+      JOIN pg_catalog.pg_roles m ON m.oid = am.member
+      WHERE r.rolname = grp AND m.rolname = mbr
+    ) THEN
+      EXECUTE format('REVOKE %I FROM %I', grp, mbr);
+    END IF;
+  END LOOP;
+END
+$separation$;
 
 -- Schema public is owned by ai_studio_owner (the NOLOGIN migration/object owner).
 -- PUBLIC loses CREATE; app/approver only get USAGE.
