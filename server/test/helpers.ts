@@ -1,6 +1,8 @@
 import type { AddressInfo } from 'node:net';
 import { randomUUID } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
+import { closeSync, existsSync, openSync, unlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Client, Pool, type PoolConfig } from 'pg';
@@ -10,7 +12,7 @@ export interface TestServer {
   baseUrl: string;
   api: ApiApp;
   databaseConfig: PoolConfig;
-  /** Cluster-admin pool for test-only direct SQL setup/bypass probes (never used by API). */
+  /** Migration-owner role pool for test-only fixture/setup/cleanup SQL (never used by API). */
   adminDb: Pool;
   close(): Promise<void>;
 }
@@ -57,11 +59,77 @@ function runOrThrow(
   return { stdout: result.stdout ?? '', stderr: result.stderr ?? '' };
 }
 
-export function testRoles(): { adminRole: string; ownerRole: string; appRole: string } {
+export function testRoles(): {
+  adminRole: string;
+  ownerRole: string;
+  appRole: string;
+  approverRole: string;
+} {
   return {
     adminRole: process.env.AI_STUDIO_TEST_PGUSER ?? 'postgres',
     ownerRole: process.env.AI_STUDIO_TEST_OWNER_ROLE ?? 'ai_studio_owner',
-    appRole: process.env.AI_STUDIO_TEST_APP_ROLE ?? 'ai_studio_app'
+    appRole: process.env.AI_STUDIO_TEST_APP_ROLE ?? 'ai_studio_app',
+    approverRole: process.env.AI_STUDIO_TEST_APPROVER_ROLE ?? 'ai_studio_approver'
+  };
+}
+
+function sleepSync(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+function withFileLock<T>(lockPath: string, work: () => T): T {
+  const deadline = Date.now() + 30000;
+  let fd: number | null = null;
+  while (fd === null) {
+    try {
+      fd = openSync(lockPath, 'wx');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      if (Date.now() > deadline) {
+        throw new Error(`Timed out waiting for provisioning lock ${lockPath}`);
+      }
+      sleepSync(25);
+    }
+  }
+  try {
+    return work();
+  } finally {
+    closeSync(fd);
+    try {
+      unlinkSync(lockPath);
+    } catch {
+      // ignore cleanup race
+    }
+  }
+}
+
+export interface ProvisioningSqlPaths {
+  rolesSql: string;
+  grantsSql: string;
+  source: 'official-p0-data' | 'temp-b-equivalent';
+}
+
+/**
+ * Prefer A's authoritative db/provisioning/{roles,grants}.sql when present in the
+ * pinned p0-data archive (or via AI_STUDIO_PROVISIONING_DIR). Until A's commit
+ * lands, fall back to B's temporary equivalents mirroring the DBA contract
+ * (ai_studio_owner / ai_studio_app / ai_studio_approver + exact grants).
+ */
+export function resolveProvisioningSql(
+  dbDir: string,
+  testDir: string,
+  overrideDir: string | undefined = process.env.AI_STUDIO_PROVISIONING_DIR
+): ProvisioningSqlPaths {
+  const provisioningDir = overrideDir ?? join(dbDir, 'provisioning');
+  const officialRoles = join(provisioningDir, 'roles.sql');
+  const officialGrants = join(provisioningDir, 'grants.sql');
+  if (existsSync(officialRoles) && existsSync(officialGrants)) {
+    return { rolesSql: officialRoles, grantsSql: officialGrants, source: 'official-p0-data' };
+  }
+  return {
+    rolesSql: join(testDir, 'provisioning-roles.temp.sql'),
+    grantsSql: join(testDir, 'provisioning-grants.temp.sql'),
+    source: 'temp-b-equivalent'
   };
 }
 
@@ -72,22 +140,14 @@ export async function createTestDatabase(): Promise<TestDatabase> {
   const dbDir = requiredEnv('AI_STUDIO_TEST_P0_DATA_DB_DIR');
   const dbName = `ai_studio_test_${randomUUID().replace(/-/g, '').slice(0, 16)}`;
   const testDir = fileURLToPath(new URL('.', import.meta.url));
+  const provisioning = resolveProvisioningSql(dbDir, testDir);
 
-  // G blocker 5: database owned by migration owner; app role is least-privilege.
+  // G blocker 5 + DBA contract: owner owns public objects and runs migrate;
+  // app is least-privilege (no DDL/approval/reject/TRUNCATE); approver is NOLOGIN.
   const admin = new Client({ host, port, user: adminRole, database: 'postgres' });
   await admin.connect();
   try {
     await admin.query(`CREATE DATABASE ${dbName} OWNER ${ownerRole}`);
-    const dbAdmin = new Client({ host, port, user: adminRole, database: dbName });
-    await dbAdmin.connect();
-    try {
-      await dbAdmin.query(`GRANT CONNECT ON DATABASE ${dbName} TO ${appRole}`);
-      await dbAdmin.query('REVOKE CREATE ON SCHEMA public FROM PUBLIC');
-      await dbAdmin.query(`REVOKE CREATE ON SCHEMA public FROM ${appRole}`);
-      await dbAdmin.query(`GRANT USAGE ON SCHEMA public TO ${appRole}`);
-    } finally {
-      await dbAdmin.end();
-    }
   } finally {
     await admin.end();
   }
@@ -97,6 +157,17 @@ export async function createTestDatabase(): Promise<TestDatabase> {
   // via libpq startup options while session_user remains the cluster admin.
   const ownerConninfo = `${adminConninfo} options='-c role=${ownerRole}'`;
   const appConninfo = `host=${host} port=${port} user=${appRole} dbname=${dbName}`;
+
+  const psqlFile = (conninfo: string, file: string): void => {
+    runOrThrow('psql', [conninfo, '-X', '-v', 'ON_ERROR_STOP=1', '-q', '-f', file]);
+  };
+  // roles.sql is idempotent; normalize this fresh DB ownership/schema owner and
+  // grants before migrations. It also contains cluster-wide ALTER ROLE / REVOKE
+  // membership statements, so serialize it across parallel test file processes
+  // to avoid "tuple concurrently updated" on pg_authid.
+  withFileLock(join(tmpdir(), `ai-studio-p0-provisioning-${port}.lock`), () => {
+    psqlFile(adminConninfo, provisioning.rolesSql);
+  });
 
   // Migrations and deterministic fixtures run as ai_studio_owner, never as app.
   runOrThrow('bash', [join(dbDir, 'scripts', 'migrate.sh'), 'up', ownerConninfo]);
@@ -109,16 +180,9 @@ export async function createTestDatabase(): Promise<TestDatabase> {
     '-f',
     join(dbDir, 'seeds', 'test_data.sql')
   ]);
-  // Temporary B-side equivalent grants (A db/provisioning/roles.sql pending).
-  runOrThrow('psql', [
-    adminConninfo,
-    '-X',
-    '-v',
-    'ON_ERROR_STOP=1',
-    '-q',
-    '-f',
-    join(testDir, 'provisioning-grants.temp.sql')
-  ]);
+  // Apply post-migration least-privilege grants (official grants.sql if pinned
+  // p0-data provides it; otherwise B temp equivalent mirroring DBA contract).
+  psqlFile(adminConninfo, provisioning.grantsSql);
 
   return {
     databaseConfig: { host, port, user: appRole, database: dbName },
@@ -144,12 +208,14 @@ export async function startTestServer(
     maxBodyBytes: options.maxBodyBytes,
     analysisEndpoints: options.analysisEndpoints
   });
-  const { adminRole } = testRoles();
+  const { adminRole, ownerRole } = testRoles();
+  // DBA contract: owner runs migrate/fixture/cleanup; app only calls API.
   const adminDb = new Pool({
     host: databaseConfig.host,
     port: databaseConfig.port,
     user: adminRole,
-    database: databaseConfig.database
+    database: databaseConfig.database,
+    options: `-c role=${ownerRole}`
   });
   const server = createHttpServer(api);
   await new Promise<void>((resolve) => {

@@ -569,9 +569,11 @@ paths:
       summary: Roll back a vocabulary batch (indicator-only, idempotent)
       description: |
         Canonical single rollback path (A README path; F /vocabulary_batches/{id}/rollback and C
-        /vocabulary/batches/{id}/rollback must align to this path). Calls A ais_rollback_vocabulary_batch
+        /vocabulary/batches/{id}/rollback must align to this path). Routes to A ais_rollback_vocabulary_batch
         (invoker function): disables batch entries and marks the batch rolled_back without deleting rows
-        or altering snapshots; re-calling an already rolled-back batch is idempotent.
+        or altering snapshots; re-calling an already rolled-back batch is idempotent. Under DBA least-privilege
+        grants.sql ai_studio_app has no vocabulary table DML, so the default app connection receives 403 forbidden;
+        a deployment role with appropriate grants is required to achieve 200 (A/DBA decision pending).
       parameters:
         - $ref: '#/components/parameters/BatchId'
       requestBody:
@@ -604,7 +606,9 @@ paths:
         Canonical approval route mapping A 0007 ais_approve_model_rule_version or
         ais_approve_layout_template_version (selected by resolving rule_id in model_rule_versions or
         layout_template_versions). rule_id is the rule/template version UUID. Requires actor; optional reason.
-        Idempotent when already approved; rejected versions conflict 409.
+        Idempotent when already approved; rejected versions conflict 409. DBA grants.sql grants approval EXECUTE
+        only to ai_studio_approver (NOLOGIN, not granted to app), so the default ai_studio_app connection receives
+        403 forbidden; a controlled approver login/deployment role is required for 200.
       parameters:
         - $ref: '#/components/parameters/RuleId'
       requestBody:
@@ -638,7 +642,8 @@ paths:
         ais_reject_layout_template_version (selected by resolving rule_id in model_rule_versions or
         layout_template_versions). approval_status becomes rejected (approved_at/by null); event recorded by
         the SECURITY DEFINER A function. Requires actor; optional reason. There is intentionally no
-        /api/v1/rules/{rule_id}/return route; F must use /reject.
+        /api/v1/rules/{rule_id}/return route; F must use /reject. DBA grants.sql grants reject EXECUTE only to
+        ai_studio_approver (not granted to app), so the default ai_studio_app connection receives 403 forbidden.
       parameters:
         - $ref: '#/components/parameters/RuleId'
       requestBody:

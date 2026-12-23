@@ -73,11 +73,13 @@ describe('recipe snapshots stay frozen when scene/default costume rows change', 
     );
 
     const readSnapshot = async (): Promise<{ instances: unknown; pinned: Array<Record<string, unknown>> }> => {
-      const row = await server.api.db.query(
+      // recipes/recipe_snapshots are not in ai_studio_app's 14-table least-privilege
+      // grant; test-only introspection uses the admin pool.
+      const row = await server.adminDb.query(
         'SELECT instances FROM recipe_snapshots WHERE id = $1::uuid',
         [snapshotId]
       );
-      const pinned = await server.api.db.query(
+      const pinned = await server.adminDb.query(
         `SELECT asset_version_id, role FROM recipe_snapshot_asset_versions
          WHERE snapshot_id = $1::uuid ORDER BY asset_version_id, role`,
         [snapshotId]

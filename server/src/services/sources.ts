@@ -439,9 +439,13 @@ export async function appendSnapshot(
   assertOnlyKeys(body, ['raw_text']);
   const rawText = requiredString(body, 'raw_text', { maxLength: 5_000_000 });
   return withTransaction(pool, async (client) => {
+    // Serialize snapshot numbering per source using a transaction advisory lock
+    // instead of SELECT ... FOR UPDATE, because DBA least-privilege grants give
+    // ai_studio_app only SELECT/INSERT on sources (no UPDATE privilege).
+    await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))', [sourceId]);
     const sourceRow = await queryOne<SourceRow>(
       client,
-      'SELECT * FROM sources WHERE id = $1::uuid FOR UPDATE',
+      'SELECT * FROM sources WHERE id = $1::uuid',
       [sourceId]
     );
     if (!sourceRow) throw notFoundError('source', sourceId);

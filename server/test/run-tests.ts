@@ -1,9 +1,10 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, existsSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { resolveProvisioningSql } from './helpers.ts';
 
 const P0_DATA_COMMIT = '14cacc020b3547fabfc32e947615eb16a2d4991f';
 const EXPECTED_MIGRATION_UP_SHA256: Record<string, string> = {
@@ -114,17 +115,17 @@ function main(): void {
     );
     started = true;
 
-    // G blocker 5: provision migration owner (ai_studio_owner, NOLOGIN) and
-    // least-privilege app login (ai_studio_app, NOSUPERUSER NOBYPASSRLS).
-    // A's authoritative db/provisioning/roles.sql is pending in p0-data;
-    // until then use the B-only equivalent temporary provisioning file.
-    const tempRolesSql = join(testDir, 'provisioning-roles.temp.sql');
-    const configuredRolesSql = process.env.AI_STUDIO_PROVISIONING_SQL;
-    const rolesSql =
-      configuredRolesSql && existsSync(configuredRolesSql) ? configuredRolesSql : tempRolesSql;
-    run('psql', ['-X', '-v', 'ON_ERROR_STOP=1', '-q', '-f', rolesSql], { env: baseEnv });
+    // G blocker 5 + DBA contract: provision ai_studio_owner (NOLOGIN migration
+    // owner), ai_studio_app (LOGIN least-privilege), ai_studio_approver (NOLOGIN
+    // approval-only). Prefer A's authoritative db/provisioning/roles.sql +
+    // grants.sql when present in the pinned p0-data archive; until A's commit
+    // lands, use B temp equivalents mirroring the DBA contract.
+    const provisioning = resolveProvisioningSql(dbDir, testDir);
+    run('psql', ['-X', '-v', 'ON_ERROR_STOP=1', '-q', '-f', provisioning.rolesSql], {
+      env: baseEnv
+    });
     console.log(
-      `[run-tests] role provisioning: ${rolesSql === tempRolesSql ? 'temporary B equivalent (pending A p0-data db/provisioning/roles.sql)' : rolesSql}`
+      `[run-tests] role provisioning source=${provisioning.source} roles=${provisioning.rolesSql} grants=${provisioning.grantsSql}`
     );
 
     const testFiles = readdirSync(testDir)

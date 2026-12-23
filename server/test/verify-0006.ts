@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Client } from 'pg';
+import { resolveProvisioningSql } from './helpers.ts';
 
 const P0_DATA_COMMIT = '14cacc020b3547fabfc32e947615eb16a2d4991f';
 const EXPECTED_0006_UP_SHA256 = '45ff32c703735bafacabac047e8edd3a7594d2faddb651b278ccfb2fde7ffc9f';
@@ -493,10 +494,13 @@ async function main(): Promise<void> {
     );
     clusterStarted = true;
     log(`disposable cluster started on socket ${sock} port ${port} (no listen_addresses, no pgvector)`);
-    runOk('psql', ['-X', '-v', 'ON_ERROR_STOP=1', '-q', '-f', join(testDir, 'provisioning-roles.temp.sql')], {
+    const provisioning = resolveProvisioningSql(dbDir, testDir);
+    runOk('psql', ['-X', '-v', 'ON_ERROR_STOP=1', '-q', '-f', provisioning.rolesSql], {
       env: baseEnv
     });
-    log('temporary B equivalent role provisioning applied (ai_studio_owner NOLOGIN, ai_studio_app least-privilege)');
+    log(
+      `role provisioning source=${provisioning.source} (ai_studio_owner NOLOGIN migration owner, ai_studio_app least-privilege, ai_studio_approver NOLOGIN approval-only)`
+    );
 
     const host = sock;
     const user = 'postgres';
@@ -505,6 +509,7 @@ async function main(): Promise<void> {
     const failDbName = 'verify_0006_failed_ddl';
 
     const failConn = await createDatabase(host, portNumber, user, failDbName);
+    psqlOk(failConn, ['-f', provisioning.rolesSql]);
     await assertVectorAbsent(failConn, 'fail-db baseline');
     const failMigrate = runOk('bash', [
       join(baselineDir, 'scripts', 'migrate.sh'),
@@ -514,6 +519,7 @@ async function main(): Promise<void> {
     log(`fail-db baseline 0000-0005 migrate up (as ai_studio_owner): ${failMigrate.stdout.trim().split('\n').slice(-1)[0]}`);
 
     const mainConn = await createDatabase(host, portNumber, user, baselineDbName);
+    psqlOk(mainConn, ['-f', provisioning.rolesSql]);
     await assertVectorAbsent(mainConn, 'fresh main DB');
     const formalMigrate = runOk('bash', [
       join(dbDir, 'scripts', 'migrate.sh'),

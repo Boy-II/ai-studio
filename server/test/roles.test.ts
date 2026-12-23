@@ -68,6 +68,74 @@ describe('least-privilege database roles and startup guard (G blocker 5)', () =>
     );
   });
 
+  it('matches DBA provisioning contract: owner/app/approver separation and exact app allowlist', async () => {
+    const roles = testRoles();
+    const roleRows = await server.adminDb.query<{
+      rolname: string;
+      rolcanlogin: boolean;
+      rolsuper: boolean;
+      rolbypassrls: boolean;
+    }>(
+      `SELECT rolname, rolcanlogin, rolsuper, rolbypassrls
+       FROM pg_roles
+       WHERE rolname = ANY($1::text[])
+       ORDER BY rolname`,
+      [[roles.ownerRole, roles.appRole, roles.approverRole]]
+    );
+    assert.deepEqual(
+      roleRows.rows.map((row) => [row.rolname, row.rolcanlogin, row.rolsuper, row.rolbypassrls]),
+      [
+        [roles.appRole, true, false, false],
+        [roles.approverRole, false, false, false],
+        [roles.ownerRole, false, false, false]
+      ]
+    );
+    const memberships = await server.adminDb.query<{
+      app_approver: boolean;
+      app_owner: boolean;
+      approver_owner: boolean;
+    }>(`
+      SELECT pg_has_role('ai_studio_app', 'ai_studio_approver', 'MEMBER') AS app_approver,
+             pg_has_role('ai_studio_app', 'ai_studio_owner', 'MEMBER') AS app_owner,
+             pg_has_role('ai_studio_approver', 'ai_studio_owner', 'MEMBER') AS approver_owner
+    `);
+    assert.deepEqual(memberships.rows[0], {
+      app_approver: false,
+      app_owner: false,
+      approver_owner: false
+    });
+    const privileges = await server.adminDb.query<Record<string, boolean>>(`
+      SELECT
+        has_table_privilege('ai_studio_app', 'public.sources', 'SELECT') AS app_sources_select,
+        has_table_privilege('ai_studio_app', 'public.sources', 'INSERT') AS app_sources_insert,
+        has_table_privilege('ai_studio_app', 'public.sources', 'UPDATE') AS app_sources_update,
+        has_table_privilege('ai_studio_app', 'public.characters', 'UPDATE') AS app_characters_update,
+        has_table_privilege('ai_studio_app', 'public.model_rule_versions', 'SELECT') AS app_rules_select,
+        has_table_privilege('ai_studio_app', 'public.vocabulary_batches', 'SELECT') AS app_vocab_select,
+        has_table_privilege('ai_studio_approver', 'public.model_rule_versions', 'SELECT') AS approver_rules_select,
+        has_function_privilege('ai_studio_app', 'public.ais_add_character_version(uuid,text,text,text,uuid)', 'EXECUTE') AS app_add_character_version,
+        has_function_privilege('ai_studio_app', 'public.ais_approve_model_rule_version(uuid,text,text)', 'EXECUTE') AS app_approve,
+        has_function_privilege('ai_studio_app', 'public.ais_reject_layout_template_version(uuid,text,text)', 'EXECUTE') AS app_reject,
+        has_function_privilege('ai_studio_approver', 'public.ais_approve_model_rule_version(uuid,text,text)', 'EXECUTE') AS approver_approve,
+        has_function_privilege('ai_studio_approver', 'public.ais_reject_layout_template_version(uuid,text,text)', 'EXECUTE') AS approver_reject
+    `);
+    assert.deepEqual(privileges.rows[0], {
+      app_sources_select: true,
+      app_sources_insert: true,
+      app_sources_update: false,
+      app_characters_update: true,
+      app_rules_select: false,
+      app_vocab_select: false,
+      approver_rules_select: true,
+      app_add_character_version: true,
+      app_approve: false,
+      app_reject: false,
+      approver_approve: true,
+      approver_reject: true
+    });
+    console.log('[roles] DBA provisioning contract verified: owner/app/approver separation, exact app allowlist, approval EXECUTE only approver');
+  });
+
   it('startup guard refuses superuser and table-owner roles with clear errors', async () => {
     await assert.doesNotReject(assertLeastPrivilegeDatabaseRole(server.api.pool));
     const roles = testRoles();
@@ -76,6 +144,7 @@ describe('least-privilege database roles and startup guard (G blocker 5)', () =>
     const database = String(server.databaseConfig.database);
 
     const superPool = new Pool({ host, port, user: roles.adminRole, database });
+    // Note: server.adminDb is the migration-owner pool, tested separately below.
     try {
       await assert.rejects(
         assertLeastPrivilegeDatabaseRole(superPool),
