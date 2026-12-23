@@ -49,6 +49,22 @@ import {
   rollbackVocabularyBatch,
   type GovernanceAuthorizer
 } from './services/governance.ts';
+import {
+  completeAnalysisBatch,
+  createAnalysisBatch,
+  createAnalysisCandidate,
+  failAnalysisBatch,
+  getAnalysisBatch,
+  getAnalysisCandidate,
+  getOutputInputs,
+  getRule,
+  listAnalysisBatches,
+  listAnalysisCandidates,
+  listPendingCandidates,
+  listRules,
+  resubmitAnalysisCandidate,
+  searchPage
+} from './services/analysis.ts';
 
 export interface ApiApp {
   router: Router;
@@ -189,6 +205,53 @@ export function createApi(options: CreateApiOptions = {}): ApiApp {
 
   router.add('POST', '/api/v1/analysis/submissions', async ({ res, body }) => {
     sendJson(res, 200, await submitAnalysis(pool, body, analysisEndpoints));
+  });
+
+  router.add('POST', '/api/v1/analysis/batches', async ({ res, body }) => {
+    sendJson(res, 201, await createAnalysisBatch(pool, body));
+  });
+  router.add('GET', '/api/v1/analysis/batches', async ({ res }) => {
+    sendJson(res, 200, await listAnalysisBatches(pool));
+  });
+  router.add('GET', '/api/v1/analysis/batches/{batch_id}', async ({ res, params }) => {
+    sendJson(res, 200, await getAnalysisBatch(pool, params.batch_id as string));
+  });
+  router.add('POST', '/api/v1/analysis/batches/{batch_id}/complete', async ({ res, params }) => {
+    sendJson(res, 200, await completeAnalysisBatch(pool, params.batch_id as string));
+  });
+  router.add('POST', '/api/v1/analysis/batches/{batch_id}/fail', async ({ res, params }) => {
+    sendJson(res, 200, await failAnalysisBatch(pool, params.batch_id as string));
+  });
+  router.add('POST', '/api/v1/analysis/candidates', async ({ res, body }) => {
+    sendJson(res, 201, await createAnalysisCandidate(pool, body));
+  });
+  router.add('GET', '/api/v1/analysis/candidates', async ({ res, query }) => {
+    sendJson(res, 200, await listAnalysisCandidates(pool, query));
+  });
+  router.add('GET', '/api/v1/analysis/pending', async ({ res, query }) => {
+    sendJson(res, 200, await listPendingCandidates(pool, query));
+  });
+  router.add('GET', '/api/v1/analysis/candidates/{candidate_id}', async ({ res, params }) => {
+    sendJson(res, 200, await getAnalysisCandidate(pool, params.candidate_id as string));
+  });
+  router.add(
+    'POST',
+    '/api/v1/analysis/candidates/{candidate_id}/resubmit',
+    async ({ res, params, body }) => {
+      sendJson(res, 200, await resubmitAnalysisCandidate(pool, params.candidate_id as string, body));
+    }
+  );
+  router.add('GET', '/api/v1/search', async ({ res, query }) => {
+    sendJson(res, 200, await searchPage(pool, query));
+  });
+  router.add('GET', '/api/v1/output-inputs', async ({ res, query }) => {
+    sendJson(res, 200, await getOutputInputs(pool, query));
+  });
+  router.add('GET', '/api/v1/rules', async ({ res, query }) => {
+    sendJson(res, 200, await listRules(pool, query));
+  });
+  router.add('GET', '/api/v1/rules/{rule_id}', async ({ res, params }) => {
+    sendJson(res, 200, await getRule(pool, params.rule_id as string));
   });
 
   router.add('POST', '/api/v1/vocabulary-batches/{batch_id}/rollback', async ({ req, res, params, body }) => {

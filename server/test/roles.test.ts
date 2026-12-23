@@ -43,7 +43,7 @@ describe('least-privilege database roles and startup guard (G blocker 5)', () =>
     assert.equal(identity.rows[0]?.owns_public_relations, false);
     assert.equal(
       PG_SCHEMA_CONTRACT,
-      'p0/data 58645f1 nine migrations 0000-0008 (public schema)'
+      'p0/data 6a84f37 ten migrations 0000-0009 (public schema)'
     );
     await assert.doesNotReject(assertLeastPrivilegeDatabaseRole(server.api.pool));
     console.log(
@@ -149,7 +149,40 @@ describe('least-privilege database roles and startup guard (G blocker 5)', () =>
         has_function_privilege('ai_studio_app', 'public.ais_rollback_vocabulary_batch(uuid,text,text)', 'EXECUTE') AS app_rollback,
         has_function_privilege('ai_studio_approver', 'public.ais_approve_model_rule_version(uuid,text,text)', 'EXECUTE') AS approver_approve,
         has_function_privilege('ai_studio_approver', 'public.ais_reject_layout_template_version(uuid,text,text)', 'EXECUTE') AS approver_reject,
-        has_function_privilege('ai_studio_approver', 'public.ais_rollback_vocabulary_batch(uuid,text,text)', 'EXECUTE') AS approver_rollback
+        has_function_privilege('ai_studio_approver', 'public.ais_rollback_vocabulary_batch(uuid,text,text)', 'EXECUTE') AS approver_rollback,
+        has_table_privilege('ai_studio_app', 'public.schema_migrations', 'SELECT') AS app_migrations_select,
+        has_table_privilege('ai_studio_approver', 'public.schema_migrations', 'SELECT') AS approver_migrations_select,
+        has_table_privilege('ai_studio_app', 'public.analysis_batches', 'SELECT') AS app_analysis_batches_select,
+        has_table_privilege('ai_studio_app', 'public.analysis_batches', 'INSERT') AS app_analysis_batches_insert,
+        has_table_privilege('ai_studio_app', 'public.analysis_candidates', 'SELECT') AS app_analysis_candidates_select,
+        has_table_privilege('ai_studio_app', 'public.analysis_candidates', 'UPDATE') AS app_analysis_candidates_update,
+        has_table_privilege('ai_studio_app', 'public.analysis_citation_attempts', 'SELECT') AS app_attempts_select,
+        has_table_privilege('ai_studio_app', 'public.analysis_candidate_events', 'SELECT') AS app_events_select,
+        has_table_privilege('ai_studio_app', 'public.analysis_batches_api', 'SELECT') AS app_batches_view_select,
+        has_table_privilege('ai_studio_app', 'public.analysis_candidates_api', 'SELECT') AS app_candidates_view_select,
+        has_table_privilege('ai_studio_app', 'public.analysis_vocabulary_entries_api', 'SELECT') AS app_vocab_view_select,
+        has_table_privilege('ai_studio_app', 'public.analysis_rules_api', 'SELECT') AS app_rules_view_select,
+        has_table_privilege('ai_studio_app', 'public.analysis_idempotency_keys', 'SELECT') AS app_idempotency_select,
+        has_table_privilege('ai_studio_app', 'public.vocabulary_entries', 'SELECT') AS app_vocab_entries_select,
+        has_table_privilege('ai_studio_app', 'public.layout_template_versions', 'SELECT') AS app_template_versions_select,
+        has_table_privilege('ai_studio_app', 'public.rule_approval_events', 'SELECT') AS app_approval_events_select,
+        has_table_privilege('ai_studio_app', 'public.analysis_batches', 'UPDATE') AS app_analysis_batches_update,
+        has_table_privilege('ai_studio_approver', 'public.analysis_batches', 'SELECT') AS approver_analysis_batches_select,
+        has_table_privilege('ai_studio_approver', 'public.analysis_candidates', 'SELECT') AS approver_analysis_candidates_select,
+        has_table_privilege('ai_studio_approver', 'public.analysis_batches_api', 'SELECT') AS approver_analysis_batches_view_select,
+        has_table_privilege('ai_studio_approver', 'public.analysis_rules_api', 'SELECT') AS approver_analysis_rules_view_select,
+        has_table_privilege('ai_studio_approver', 'public.analysis_candidates', 'UPDATE') AS approver_analysis_candidates_update,
+        has_function_privilege('ai_studio_app', 'public.ais_create_analysis_batch(text,text,text,text)', 'EXECUTE') AS app_create_analysis_batch,
+        has_function_privilege('ai_studio_app', 'public.ais_complete_analysis_batch(uuid)', 'EXECUTE') AS app_complete_analysis_batch,
+        has_function_privilege('ai_studio_app', 'public.ais_fail_analysis_batch(uuid)', 'EXECUTE') AS app_fail_analysis_batch,
+        has_function_privilege('ai_studio_app', 'public.ais_create_analysis_candidate(uuid,text,text,text,text[],jsonb,boolean,uuid,jsonb,jsonb,text,text)', 'EXECUTE') AS app_create_analysis_candidate,
+        has_function_privilege('ai_studio_app', 'public.ais_resubmit_analysis_candidate(uuid,boolean,jsonb,integer,jsonb)', 'EXECUTE') AS app_resubmit_analysis_candidate,
+        has_function_privilege('ai_studio_app', 'public.ais_effective_vocabulary_entries(text)', 'EXECUTE') AS app_effective_vocabulary,
+        has_function_privilege('ai_studio_app', 'public.ais_output_inputs(text)', 'EXECUTE') AS app_output_inputs,
+        has_function_privilege('ai_studio_app', 'public.ais_search_page(text,text[],integer,integer,boolean)', 'EXECUTE') AS app_search_page,
+        has_function_privilege('ai_studio_approver', 'public.ais_create_analysis_batch(text,text,text,text)', 'EXECUTE') AS approver_create_analysis_batch,
+        has_function_privilege('ai_studio_approver', 'public.ais_output_inputs(text)', 'EXECUTE') AS approver_output_inputs,
+        has_function_privilege('ai_studio_approver', 'public.ais_search_page(text,text[],integer,integer,boolean)', 'EXECUTE') AS approver_search_page
     `);
     assert.deepEqual(privileges.rows[0], {
       app_sources_select: true,
@@ -178,9 +211,104 @@ describe('least-privilege database roles and startup guard (G blocker 5)', () =>
       app_rollback: false,
       approver_approve: true,
       approver_reject: true,
-      approver_rollback: true
+      approver_rollback: true,
+      app_migrations_select: true,
+      approver_migrations_select: true,
+      app_analysis_batches_select: true,
+      app_analysis_batches_insert: false,
+      app_analysis_candidates_select: true,
+      app_analysis_candidates_update: false,
+      app_attempts_select: true,
+      app_events_select: true,
+      app_batches_view_select: true,
+      app_candidates_view_select: true,
+      app_vocab_view_select: true,
+      app_rules_view_select: true,
+      app_idempotency_select: false,
+      app_vocab_entries_select: false,
+      app_template_versions_select: false,
+      app_approval_events_select: false,
+      app_analysis_batches_update: false,
+      approver_analysis_batches_select: false,
+      approver_analysis_candidates_select: false,
+      approver_analysis_batches_view_select: false,
+      approver_analysis_rules_view_select: false,
+      approver_analysis_candidates_update: false,
+      app_create_analysis_batch: true,
+      app_complete_analysis_batch: true,
+      app_fail_analysis_batch: true,
+      app_create_analysis_candidate: true,
+      app_resubmit_analysis_candidate: true,
+      app_effective_vocabulary: true,
+      app_output_inputs: true,
+      app_search_page: true,
+      approver_create_analysis_batch: false,
+      approver_output_inputs: false,
+      approver_search_page: false
     });
-    console.log('[roles] DBA provisioning contract verified: owner/app/approver separation, exact app allowlist, governance rights only approver');
+    console.log('[roles] DBA provisioning contract verified: owner/app/approver separation, exact app allowlist, 0009 analysis grants, governance rights only approver');
+  });
+
+  it('0009 least-privilege probes: app lifecycle works while direct analysis/vocab/rules DML and governance EXECUTE fail 42501; approver has no analysis access', async () => {
+    const roles = testRoles();
+    const approverPool = new Pool({
+      host: server.databaseConfig.host,
+      port: server.databaseConfig.port,
+      user: roles.approverLogin,
+      database: server.databaseConfig.database
+    });
+    const appDenied = [
+      ['SELECT vocabulary_entries', 'SELECT count(*) FROM vocabulary_entries'],
+      ['SELECT model_rule_versions', 'SELECT count(*) FROM model_rule_versions'],
+      ['SELECT layout_template_versions', 'SELECT count(*) FROM layout_template_versions'],
+      ['SELECT rule_approval_events', 'SELECT count(*) FROM rule_approval_events'],
+      ['INSERT analysis_batches', "INSERT INTO analysis_batches (id, mode, status) VALUES (gen_random_uuid(), 'manual', 'open')"],
+      ['UPDATE analysis_candidates', "UPDATE analysis_candidates SET name = 'forged'"],
+      ['DELETE analysis_candidate_events', 'DELETE FROM analysis_candidate_events'],
+      ['INSERT vocabulary_entries', "INSERT INTO vocabulary_entries (batch_id, term) VALUES ('90000000-0000-4000-8000-000000000011', 'forged')"],
+      ['EXECUTE approve', "SELECT * FROM ais_approve_model_rule_version('00000000-0000-4000-8000-000000000000'::uuid, 'app', NULL)"],
+      ['EXECUTE rollback', "SELECT * FROM ais_rollback_vocabulary_batch('00000000-0000-4000-8000-000000000000'::uuid, 'app', NULL)"]
+    ] as const;
+    try {
+      for (const [label, sql] of appDenied) {
+        await assert.rejects(server.api.db.query(sql), (error: any) => {
+          assert.equal(error.code, '42501', `${label}: ${error.message}`);
+          console.log(`[roles] app 0009 denied ${label} SQLSTATE ${error.code}`);
+          return true;
+        });
+      }
+      // App can read the new analysis tables/views and execute lifecycle/read
+      // functions, but the read views contain no rows for the fixtures as app.
+      const appRead = await server.api.db.query<{ batches: number; entries: number; inputs: unknown; search: unknown }>(
+        `SELECT (SELECT count(*)::int FROM analysis_batches_api) AS batches,
+                (SELECT count(*)::int FROM analysis_vocabulary_entries_api) AS entries,
+                ais_output_inputs(NULL) AS inputs,
+                ais_search_page('雨夜', NULL, 5, 0, false) AS search`
+      );
+      assert.equal(typeof appRead.rows[0]?.batches, 'number');
+      assert.equal(typeof appRead.rows[0]?.entries, 'number');
+      assert.ok(appRead.rows[0]?.inputs && typeof appRead.rows[0]?.inputs === 'object');
+      assert.ok(appRead.rows[0]?.search && typeof appRead.rows[0]?.search === 'object');
+
+      const approverDenied = [
+        ['SELECT analysis_batches', 'SELECT count(*) FROM analysis_batches'],
+        ['SELECT analysis_candidates', 'SELECT count(*) FROM analysis_candidates'],
+        ['SELECT analysis_rules_api', 'SELECT count(*) FROM analysis_rules_api'],
+        ['EXECUTE create batch', "SELECT * FROM ais_create_analysis_batch('manual', NULL, NULL, NULL)"],
+        ['EXECUTE output inputs', 'SELECT ais_output_inputs(NULL)'],
+        ['EXECUTE search page', "SELECT ais_search_page('雨夜', NULL, 5, 0, false)"],
+        ['EXECUTE complete batch', "SELECT * FROM ais_complete_analysis_batch('00000000-0000-4000-8000-000000000000'::uuid)"]
+      ] as const;
+      for (const [label, sql] of approverDenied) {
+        await assert.rejects(approverPool.query(sql), (error: any) => {
+          assert.equal(error.code, '42501', `${label}: ${error.message}`);
+          console.log(`[roles] approver 0009 denied ${label} SQLSTATE ${error.code}`);
+          return true;
+        });
+      }
+    } finally {
+      await approverPool.end();
+    }
   });
 
   it('approver is SELECT-only on vocabulary tables: direct UPDATE/INSERT/DELETE rejected 42501 while rollback function EXECUTE works (0008)', async () => {
