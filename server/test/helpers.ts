@@ -26,6 +26,8 @@ export interface TestDatabase {
   adminConninfo: string;
   /** Migration owner role conninfo (ai_studio_owner, set via startup options). */
   ownerConninfo: string;
+  /** Controlled deployment-style approver login config (member of ai_studio_approver). */
+  approverConfig: PoolConfig;
   dbName: string;
   appRole: string;
   ownerRole: string;
@@ -64,12 +66,14 @@ export function testRoles(): {
   ownerRole: string;
   appRole: string;
   approverRole: string;
+  approverLogin: string;
 } {
   return {
     adminRole: process.env.AI_STUDIO_TEST_PGUSER ?? 'postgres',
     ownerRole: process.env.AI_STUDIO_TEST_OWNER_ROLE ?? 'ai_studio_owner',
     appRole: process.env.AI_STUDIO_TEST_APP_ROLE ?? 'ai_studio_app',
-    approverRole: process.env.AI_STUDIO_TEST_APPROVER_ROLE ?? 'ai_studio_approver'
+    approverRole: process.env.AI_STUDIO_TEST_APPROVER_ROLE ?? 'ai_studio_approver',
+    approverLogin: process.env.AI_STUDIO_TEST_APPROVER_LOGIN ?? 'ai_studio_approver_test'
   };
 }
 
@@ -136,7 +140,7 @@ export function resolveProvisioningSql(
 export async function createTestDatabase(): Promise<TestDatabase> {
   const host = requiredEnv('AI_STUDIO_TEST_PGHOST');
   const port = Number(requiredEnv('AI_STUDIO_TEST_PGPORT'));
-  const { adminRole, ownerRole, appRole } = testRoles();
+  const { adminRole, ownerRole, appRole, approverLogin } = testRoles();
   const dbDir = requiredEnv('AI_STUDIO_TEST_P0_DATA_DB_DIR');
   const dbName = `ai_studio_test_${randomUUID().replace(/-/g, '').slice(0, 16)}`;
   const testDir = fileURLToPath(new URL('.', import.meta.url));
@@ -189,6 +193,7 @@ export async function createTestDatabase(): Promise<TestDatabase> {
     conninfo: appConninfo,
     adminConninfo,
     ownerConninfo,
+    approverConfig: { host, port, user: approverLogin, database: dbName },
     dbName,
     appRole,
     ownerRole
@@ -200,13 +205,19 @@ export async function startTestServer(
     databaseConfig?: PoolConfig;
     maxBodyBytes?: number;
     analysisEndpoints?: { local?: string; cloud?: string };
+    governanceDatabaseConfig?: PoolConfig;
+    governanceDatabaseUrl?: string;
+    governanceOperators?: Record<string, string>;
   } = {}
 ): Promise<TestServer> {
   const databaseConfig = options.databaseConfig ?? (await createTestDatabase()).databaseConfig;
   const api = createApi({
     databaseConfig,
     maxBodyBytes: options.maxBodyBytes,
-    analysisEndpoints: options.analysisEndpoints
+    analysisEndpoints: options.analysisEndpoints,
+    governanceDatabaseConfig: options.governanceDatabaseConfig,
+    governanceDatabaseUrl: options.governanceDatabaseUrl,
+    governanceOperators: options.governanceOperators
   });
   const { adminRole, ownerRole } = testRoles();
   // DBA contract: owner runs migrate/fixture/cleanup; app only calls API.

@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { resolveProvisioningSql } from './helpers.ts';
+import { resolveProvisioningSql, testRoles } from './helpers.ts';
 
 const P0_DATA_COMMIT = '14cacc020b3547fabfc32e947615eb16a2d4991f';
 const EXPECTED_MIGRATION_UP_SHA256: Record<string, string> = {
@@ -124,8 +124,25 @@ function main(): void {
     run('psql', ['-X', '-v', 'ON_ERROR_STOP=1', '-q', '-f', provisioning.rolesSql], {
       env: baseEnv
     });
+    // Test-only deployment login granted A's NOLOGIN ai_studio_approver group
+    // (production deployment creates its own controlled approver login).
+    const { approverRole, approverLogin } = testRoles();
+    run(
+      'psql',
+      [
+        '-X',
+        '-v',
+        'ON_ERROR_STOP=1',
+        '-q',
+        '-c',
+        `DO $$ BEGIN IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '${approverLogin}') THEN CREATE ROLE ${approverLogin} LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE; END IF; END $$;`,
+        '-c',
+        `GRANT ${approverRole} TO ${approverLogin};`
+      ],
+      { env: baseEnv }
+    );
     console.log(
-      `[run-tests] role provisioning source=${provisioning.source} roles=${provisioning.rolesSql} grants=${provisioning.grantsSql}`
+      `[run-tests] role provisioning source=${provisioning.source} roles=${provisioning.rolesSql} grants=${provisioning.grantsSql}; test approver login=${approverLogin} member of ${approverRole}`
     );
 
     const testFiles = readdirSync(testDir)

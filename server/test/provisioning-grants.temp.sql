@@ -148,4 +148,28 @@ GRANT EXECUTE ON FUNCTION public.ais_reject_model_rule_version(uuid, text, text)
 GRANT EXECUTE ON FUNCTION public.ais_reject_layout_template_version(uuid, text, text)
   TO ai_studio_approver;
 
+-- ---------------------------------------------------------------------------
+-- 4. B temp-equivalent extension pending A commit (DBA final governance role
+--    contract): ai_studio_approver also executes rollback function and gets
+--    the minimal invoker/search-sync table privileges rollback needs. Still
+--    NOT granted to ai_studio_app. Official p0-data grants.sql will replace
+--    this block once A commits the exact list.
+-- ---------------------------------------------------------------------------
+GRANT SELECT ON TABLE
+  public.vocabulary_batches,
+  public.vocabulary_entries,
+  public.vocabulary_effective_events,
+  public.sources,
+  public.source_snapshots,
+  public.search_documents
+  TO ai_studio_approver;
+GRANT UPDATE ON TABLE
+  public.vocabulary_batches,
+  public.vocabulary_entries
+  TO ai_studio_approver;
+GRANT INSERT ON TABLE public.vocabulary_effective_events TO ai_studio_approver;
+GRANT INSERT, UPDATE, DELETE ON TABLE public.search_documents TO ai_studio_approver;
+GRANT EXECUTE ON FUNCTION public.ais_rollback_vocabulary_batch(uuid, text, text)
+  TO ai_studio_approver;
+
 COMMIT;

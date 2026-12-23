@@ -232,6 +232,85 @@ describe('source preservation API', () => {
     assert.equal(filtered.json.items.every((item: any) => item.category === 'community_skill'), true);
   });
 
+  it('serializes concurrent appendSnapshot per source with advisory lock and does not block other sources', async () => {
+    const createdA = await request(server.baseUrl, 'POST', '/api/v1/sources', {
+      title: '併發快照來源 A',
+      category: 'personal_prompt',
+      provider: '柏毅',
+      raw_text: 'A 初始原文'
+    });
+    assert.equal(createdA.status, 201, createdA.text);
+    const sourceA = createdA.json.source.id;
+
+    const createdB = await request(server.baseUrl, 'POST', '/api/v1/sources', {
+      title: '併發快照來源 B',
+      category: 'personal_prompt',
+      provider: '柏毅',
+      raw_text: 'B 初始原文'
+    });
+    assert.equal(createdB.status, 201, createdB.text);
+    const sourceB = createdB.json.source.id;
+
+    // Same source: 5 parallel appends must serialize with unique contiguous versions.
+    const parallel = await Promise.all(
+      Array.from({ length: 5 }, (_, index) =>
+        request(server.baseUrl, 'POST', `/api/v1/sources/${sourceA}/snapshots`, {
+          raw_text: `A 併發內容 ${index}`
+        })
+      )
+    );
+    assert.deepEqual(
+      parallel.map((r) => r.status),
+      [201, 201, 201, 201, 201]
+    );
+    const numbers = parallel.map((r) => r.json.snapshot_number).sort((a, b) => a - b);
+    assert.deepEqual(numbers, [2, 3, 4, 5, 6]);
+    const rowsA = await server.api.db.query(
+      'SELECT version_no FROM source_snapshots WHERE source_id = $1::uuid ORDER BY version_no',
+      [sourceA]
+    );
+    assert.deepEqual(rowsA.rows.map((row: any) => row.version_no), [1, 2, 3, 4, 5, 6]);
+
+    // Cross-source: hold the source-A advisory lock in a transaction; append to A
+    // waits, while append to B still completes promptly.
+    const lockClient = await server.adminDb.connect();
+    try {
+      await lockClient.query('BEGIN');
+      await lockClient.query('SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))', [
+        sourceA
+      ]);
+      let aSettled = false;
+      const pendingA = request(server.baseUrl, 'POST', `/api/v1/sources/${sourceA}/snapshots`, {
+        raw_text: 'A 被鎖住等待'
+      }).then((response) => {
+        aSettled = true;
+        return response;
+      });
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      assert.equal(aSettled, false, 'source A append must wait for same-source advisory lock');
+
+      const bPromise = request(server.baseUrl, 'POST', `/api/v1/sources/${sourceB}/snapshots`, {
+        raw_text: 'B 不應被 A 阻塞'
+      });
+      const bResult = await Promise.race([
+        bPromise,
+        new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error('append to source B was blocked by source A lock')), 3000)
+        )
+      ]);
+      assert.equal(bResult.status, 201, bResult.text);
+      assert.equal(bResult.json.snapshot_number, 2);
+      assert.equal(aSettled, false, 'source A append must still be waiting until lock release');
+
+      await lockClient.query('ROLLBACK');
+      const aResult = await pendingA;
+      assert.equal(aResult.status, 201, aResult.text);
+      assert.equal(aResult.json.snapshot_number, 7);
+    } finally {
+      await lockClient.release();
+    }
+  });
+
   it('rejects third-party authorization inheritance with 422 and tracks third-party false plus redistribution evidence', async () => {
     const beforeCounts = await server.api.db.query(
       `SELECT

@@ -1,5 +1,6 @@
 import { createApi, createHttpServer } from './app.ts';
 import { assertLeastPrivilegeDatabaseRole, requireDatabaseUrl } from './db.ts';
+import { parseGovernanceOperatorsFromEnv } from './services/governance.ts';
 
 async function main(): Promise<void> {
   const port = Number(process.env.PORT ?? 8787);
@@ -17,7 +18,14 @@ async function main(): Promise<void> {
       : {})
   };
 
-  const api = createApi({ databaseUrl, analysisEndpoints });
+  const governanceDatabaseUrl = process.env.AI_STUDIO_APPROVER_DATABASE_URL?.trim() || undefined;
+  const governanceOperators = parseGovernanceOperatorsFromEnv(process.env);
+  const api = createApi({
+    databaseUrl,
+    analysisEndpoints,
+    governanceDatabaseUrl,
+    governanceOperators
+  });
   try {
     await assertLeastPrivilegeDatabaseRole(api.pool);
   } catch (error) {

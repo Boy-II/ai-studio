@@ -53,6 +53,9 @@ info:
       /vocabulary_batches/{id}/rollback and C /vocabulary/batches/{id}/rollback must align). Rules decisions use
       POST /api/v1/rules/{rule_id}/approve and POST /api/v1/rules/{rule_id}/reject (A 0007 ais_approve_* /
       ais_reject_*); there is deliberately no /api/v1/rules/{rule_id}/return route (F must remove/replace /return).
+      Governance routes require independent AI_STUDIO_APPROVER_DATABASE_URL (login member of ai_studio_approver;
+      never app fallback) plus server-side operator token->actor identity (Authorization: Bearer token); unset or
+      invalid identity/connection fails closed 403 forbidden, and request body actor is never accepted.
 
     Shared conventions:
     - All resource identifiers are server-generated UUID strings.
@@ -569,11 +572,13 @@ paths:
       summary: Roll back a vocabulary batch (indicator-only, idempotent)
       description: |
         Canonical single rollback path (A README path; F /vocabulary_batches/{id}/rollback and C
-        /vocabulary/batches/{id}/rollback must align to this path). Routes to A ais_rollback_vocabulary_batch
-        (invoker function): disables batch entries and marks the batch rolled_back without deleting rows
-        or altering snapshots; re-calling an already rolled-back batch is idempotent. Under DBA least-privilege
-        grants.sql ai_studio_app has no vocabulary table DML, so the default app connection receives 403 forbidden;
-        a deployment role with appropriate grants is required to achieve 200 (A/DBA decision pending).
+        /vocabulary/batches/{id}/rollback must align to this path). Routes only to A
+        ais_rollback_vocabulary_batch (no direct UPDATE/DELETE): disables batch entries and marks the batch
+        rolled_back without deleting rows or altering snapshots; idempotent. Requires server-side authenticated
+        operator (Authorization: Bearer <token> mapped to a trusted actor server-side; actor is never read from
+        request body) AND independent AI_STUDIO_APPROVER_DATABASE_URL (login role member of ai_studio_approver,
+        not the app pool). Unset/invalid operator identity or approver connection fails closed 403 forbidden with
+        no fallback to ai_studio_app; default app role has no governance execution rights.
       parameters:
         - $ref: '#/components/parameters/BatchId'
       requestBody:
@@ -605,10 +610,11 @@ paths:
       description: |
         Canonical approval route mapping A 0007 ais_approve_model_rule_version or
         ais_approve_layout_template_version (selected by resolving rule_id in model_rule_versions or
-        layout_template_versions). rule_id is the rule/template version UUID. Requires actor; optional reason.
-        Idempotent when already approved; rejected versions conflict 409. DBA grants.sql grants approval EXECUTE
-        only to ai_studio_approver (NOLOGIN, not granted to app), so the default ai_studio_app connection receives
-        403 forbidden; a controlled approver login/deployment role is required for 200.
+        layout_template_versions). rule_id is the rule/template version UUID; optional reason only (actor is
+        never accepted in body). Idempotent when already approved; rejected versions conflict 409. Requires
+        server-side authenticated operator (Authorization: Bearer <token> mapped server-side to trusted actor)
+        and independent AI_STUDIO_APPROVER_DATABASE_URL login member of ai_studio_approver; unset/invalid fails
+        closed 403 forbidden without falling back to ai_studio_app.
       parameters:
         - $ref: '#/components/parameters/RuleId'
       requestBody:
@@ -641,9 +647,11 @@ paths:
         Canonical rejection route mapping A 0007 ais_reject_model_rule_version or
         ais_reject_layout_template_version (selected by resolving rule_id in model_rule_versions or
         layout_template_versions). approval_status becomes rejected (approved_at/by null); event recorded by
-        the SECURITY DEFINER A function. Requires actor; optional reason. There is intentionally no
-        /api/v1/rules/{rule_id}/return route; F must use /reject. DBA grants.sql grants reject EXECUTE only to
-        ai_studio_approver (not granted to app), so the default ai_studio_app connection receives 403 forbidden.
+        the SECURITY DEFINER A function. Optional reason only; actor comes from server-side authenticated
+        operator identity (Authorization: Bearer token -> trusted actor), never request body. There is intentionally
+        no /api/v1/rules/{rule_id}/return route; F must use /reject. Requires independent
+        AI_STUDIO_APPROVER_DATABASE_URL login member of ai_studio_approver; unset/invalid fails closed 403
+        forbidden without falling back to ai_studio_app.
       parameters:
         - $ref: '#/components/parameters/RuleId'
       requestBody:
@@ -1064,13 +1072,10 @@ components:
       type: object
       additionalProperties: false
       properties:
-        actor:
-          type: string
-          maxLength: 500
-          description: Actor display name; defaults to system when omitted.
         reason:
           type: [string, 'null']
           maxLength: 2000
+          description: Optional reason recorded with the rollback event. Actor is supplied by trusted server-side operator auth, never request body.
     VocabularyBatchRollbackResponse:
       type: object
       additionalProperties: false
@@ -1092,13 +1097,11 @@ components:
     RuleDecisionRequest:
       type: object
       additionalProperties: false
-      required: [actor]
+      description: |
+        Optional reason only. Actor is supplied by verified server-side operator identity
+        (Authorization: Bearer token mapped to trusted actor) and maps to A p_actor; client-supplied actor is
+        rejected as unknown_field and never trusted.
       properties:
-        actor:
-          type: string
-          minLength: 1
-          maxLength: 500
-          description: Approval/rejection actor display name (maps to A p_actor; required non-blank).
         reason:
           type: [string, 'null']
           maxLength: 2000

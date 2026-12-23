@@ -104,6 +104,23 @@ describe('least-privilege database roles and startup guard (G blocker 5)', () =>
       app_owner: false,
       approver_owner: false
     });
+    const approverLogin = await server.adminDb.query<{
+      rolcanlogin: boolean;
+      rolsuper: boolean;
+      rolbypassrls: boolean;
+      is_approver_member: boolean;
+    }>(
+      `SELECT rolsuper, rolbypassrls, rolcanlogin,
+              pg_has_role($1::text, 'ai_studio_approver', 'MEMBER') AS is_approver_member
+       FROM pg_roles WHERE rolname = $1::text`,
+      [roles.approverLogin]
+    );
+    assert.deepEqual(approverLogin.rows[0], {
+      rolsuper: false,
+      rolbypassrls: false,
+      rolcanlogin: true,
+      is_approver_member: true
+    });
     const privileges = await server.adminDb.query<Record<string, boolean>>(`
       SELECT
         has_table_privilege('ai_studio_app', 'public.sources', 'SELECT') AS app_sources_select,
@@ -112,12 +129,19 @@ describe('least-privilege database roles and startup guard (G blocker 5)', () =>
         has_table_privilege('ai_studio_app', 'public.characters', 'UPDATE') AS app_characters_update,
         has_table_privilege('ai_studio_app', 'public.model_rule_versions', 'SELECT') AS app_rules_select,
         has_table_privilege('ai_studio_app', 'public.vocabulary_batches', 'SELECT') AS app_vocab_select,
+        has_table_privilege('ai_studio_app', 'public.vocabulary_batches', 'UPDATE') AS app_vocab_update,
         has_table_privilege('ai_studio_approver', 'public.model_rule_versions', 'SELECT') AS approver_rules_select,
+        has_table_privilege('ai_studio_approver', 'public.vocabulary_batches', 'SELECT') AS approver_vocab_select,
+        has_table_privilege('ai_studio_approver', 'public.vocabulary_batches', 'UPDATE') AS approver_vocab_update,
+        has_table_privilege('ai_studio_approver', 'public.vocabulary_batches', 'DELETE') AS approver_vocab_delete,
+        has_table_privilege('ai_studio_approver', 'public.vocabulary_effective_events', 'INSERT') AS approver_vocab_events_insert,
+        has_table_privilege('ai_studio_approver', 'public.search_documents', 'INSERT') AS approver_search_insert,
         has_function_privilege('ai_studio_app', 'public.ais_add_character_version(uuid,text,text,text,uuid)', 'EXECUTE') AS app_add_character_version,
         has_function_privilege('ai_studio_app', 'public.ais_approve_model_rule_version(uuid,text,text)', 'EXECUTE') AS app_approve,
         has_function_privilege('ai_studio_app', 'public.ais_reject_layout_template_version(uuid,text,text)', 'EXECUTE') AS app_reject,
         has_function_privilege('ai_studio_approver', 'public.ais_approve_model_rule_version(uuid,text,text)', 'EXECUTE') AS approver_approve,
-        has_function_privilege('ai_studio_approver', 'public.ais_reject_layout_template_version(uuid,text,text)', 'EXECUTE') AS approver_reject
+        has_function_privilege('ai_studio_approver', 'public.ais_reject_layout_template_version(uuid,text,text)', 'EXECUTE') AS approver_reject,
+        has_function_privilege('ai_studio_approver', 'public.ais_rollback_vocabulary_batch(uuid,text,text)', 'EXECUTE') AS approver_rollback
     `);
     assert.deepEqual(privileges.rows[0], {
       app_sources_select: true,
@@ -126,14 +150,21 @@ describe('least-privilege database roles and startup guard (G blocker 5)', () =>
       app_characters_update: true,
       app_rules_select: false,
       app_vocab_select: false,
+      app_vocab_update: false,
       approver_rules_select: true,
+      approver_vocab_select: true,
+      approver_vocab_update: true,
+      approver_vocab_delete: false,
+      approver_vocab_events_insert: true,
+      approver_search_insert: true,
       app_add_character_version: true,
       app_approve: false,
       app_reject: false,
       approver_approve: true,
-      approver_reject: true
+      approver_reject: true,
+      approver_rollback: true
     });
-    console.log('[roles] DBA provisioning contract verified: owner/app/approver separation, exact app allowlist, approval EXECUTE only approver');
+    console.log('[roles] DBA provisioning contract verified: owner/app/approver separation, exact app allowlist, governance rights only approver');
   });
 
   it('startup guard refuses superuser and table-owner roles with clear errors', async () => {

@@ -44,8 +44,10 @@ import {
   updateSceneInstance
 } from './services/instances.ts';
 import {
+  authorizeGovernance,
   decideRuleVersion,
-  rollbackVocabularyBatch
+  rollbackVocabularyBatch,
+  type GovernanceAuthorizer
 } from './services/governance.ts';
 
 export interface ApiApp {
@@ -53,6 +55,8 @@ export interface ApiApp {
   /** PostgreSQL pool. Named `db` to keep the app handle explicit in tests and shutdown. */
   db: Pool;
   pool: Pool;
+  /** Independent governance approver pool (null when AI_STUDIO_APPROVER_DATABASE_URL unset). */
+  governancePool: Pool | null;
   routes: RegisteredRoute[];
   close(): Promise<void>;
 }
@@ -63,6 +67,12 @@ export interface CreateApiOptions {
   pool?: Pool;
   maxBodyBytes?: number;
   analysisEndpoints?: AnalysisEndpointConfig;
+  /** Independent approver pool/URL (AI_STUDIO_APPROVER_DATABASE_URL); never falls back to app pool. */
+  governanceDatabaseUrl?: string;
+  governanceDatabaseConfig?: PoolConfig;
+  governancePool?: Pool;
+  /** Server-side token -> trusted operator actor map (never supplied by request body). */
+  governanceOperators?: Record<string, string>;
 }
 
 export function createApi(options: CreateApiOptions = {}): ApiApp {
@@ -85,6 +95,18 @@ export function createApi(options: CreateApiOptions = {}): ApiApp {
       'PostgreSQL connection is required: pass databaseUrl, databaseConfig or pool (SQLite has been removed).'
     );
   }
+  let governancePool: Pool | null = null;
+  if (options.governancePool) {
+    governancePool = options.governancePool;
+  } else if (options.governanceDatabaseUrl) {
+    governancePool = createDatabasePool({ connectionString: options.governanceDatabaseUrl });
+  } else if (options.governanceDatabaseConfig) {
+    governancePool = createDatabasePool(options.governanceDatabaseConfig);
+  }
+  const governance: GovernanceAuthorizer = {
+    pool: governancePool,
+    operators: options.governanceOperators ?? {}
+  };
   const router = new Router(options.maxBodyBytes);
 
   router.add('GET', '/api/v1/health', async ({ res }) => {
@@ -169,17 +191,32 @@ export function createApi(options: CreateApiOptions = {}): ApiApp {
     sendJson(res, 200, await submitAnalysis(pool, body, analysisEndpoints));
   });
 
-  router.add('POST', '/api/v1/vocabulary-batches/{batch_id}/rollback', async ({ res, params, body }) => {
+  router.add('POST', '/api/v1/vocabulary-batches/{batch_id}/rollback', async ({ req, res, params, body }) => {
     const batchId = validateUuidPathParam(params.batch_id as string, 'batch_id');
-    sendJson(res, 200, await rollbackVocabularyBatch(pool, batchId, body));
+    const authorized = await authorizeGovernance(req, governance, 'approver_database_url');
+    sendJson(
+      res,
+      200,
+      await rollbackVocabularyBatch(authorized.pool, batchId, body, authorized.actor)
+    );
   });
-  router.add('POST', '/api/v1/rules/{rule_id}/approve', async ({ res, params, body }) => {
+  router.add('POST', '/api/v1/rules/{rule_id}/approve', async ({ req, res, params, body }) => {
     const ruleId = validateUuidPathParam(params.rule_id as string, 'rule_id');
-    sendJson(res, 200, await decideRuleVersion(pool, ruleId, body, 'approve'));
+    const authorized = await authorizeGovernance(req, governance, 'approver_database_url');
+    sendJson(
+      res,
+      200,
+      await decideRuleVersion(authorized.pool, ruleId, body, 'approve', authorized.actor)
+    );
   });
-  router.add('POST', '/api/v1/rules/{rule_id}/reject', async ({ res, params, body }) => {
+  router.add('POST', '/api/v1/rules/{rule_id}/reject', async ({ req, res, params, body }) => {
     const ruleId = validateUuidPathParam(params.rule_id as string, 'rule_id');
-    sendJson(res, 200, await decideRuleVersion(pool, ruleId, body, 'reject'));
+    const authorized = await authorizeGovernance(req, governance, 'approver_database_url');
+    sendJson(
+      res,
+      200,
+      await decideRuleVersion(authorized.pool, ruleId, body, 'reject', authorized.actor)
+    );
   });
 
   router.add('POST', '/api/v1/scenes', async ({ res, body }) => {
@@ -218,9 +255,13 @@ export function createApi(options: CreateApiOptions = {}): ApiApp {
     router,
     db: pool,
     pool,
+    governancePool,
     routes: router.registeredRoutes(),
     async close() {
       await pool.end();
+      if (governancePool && governancePool !== pool) {
+        await governancePool.end();
+      }
     }
   };
 }

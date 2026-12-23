@@ -207,6 +207,12 @@ describe('OpenAPI contract', () => {
     assert.equal(sourceRequest.additionalProperties, false);
     assert.equal('authorization' in sourceRequest.properties, false);
     assert.ok('authorization_confirmed_by_boyi' in sourceRequest.properties);
+    assert.equal('actor' in schemas.RuleDecisionRequest.properties, false);
+    assert.equal('actor' in schemas.VocabularyBatchRollbackRequest.properties, false);
+    assert.match(
+      JSON.stringify(document.paths['/api/v1/rules/{rule_id}/reject']),
+      /AI_STUDIO_APPROVER_DATABASE_URL/
+    );
   });
 
   it('live errors use the unified B error envelope with details array', async () => {
