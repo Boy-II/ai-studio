@@ -369,6 +369,101 @@ describe('source preservation API', () => {
     assert.equal(badRows.rows[0].count, 0);
   });
 
+  it('R1: accepts and preserves Traditional-Chinese fullwidth punctuation in plain source_reference over HTTP+PG, rejects credential/scheme/ASCII meta probes', async () => {
+    const positiveReferences = [
+      '《原神》官方角色頁 §3',
+      '第3集，官方網站',
+      '「角色設定集」p.12',
+      '作者：某某',
+      '角色設定（初版）',
+      '《原神》：角色設定；「初版」！？—…・（測試）'
+    ];
+    for (const [index, reference] of positiveReferences.entries()) {
+      const title = `R1 全形標點正例 ${index}`;
+      const rawText = `R1 原文 ${index}：保留全形標點`;
+      const created = await request(server.baseUrl, 'POST', '/api/v1/sources', {
+        title,
+        category: 'official_skill',
+        provider: '柏毅',
+        source_reference: reference,
+        raw_text: rawText
+      });
+      assert.equal(created.status, 201, `${reference}: ${created.text}`);
+      assert.equal(created.json.source.source_reference, reference);
+      assert.equal(created.json.snapshot.captured_source.source_reference, reference);
+      const sourceRow = await server.api.db.query(
+        'SELECT source_reference FROM sources WHERE id = $1::uuid',
+        [created.json.source.id]
+      );
+      assert.equal(sourceRow.rows[0].source_reference, reference);
+      const snapshotRow = await server.api.db.query(
+        'SELECT captured_source::text AS captured FROM source_snapshots WHERE id = $1::uuid',
+        [created.json.snapshot.id]
+      );
+      assert.equal(JSON.parse(snapshotRow.rows[0].captured).source_reference, reference);
+      const fetchedSource = await request(
+        server.baseUrl,
+        'GET',
+        `/api/v1/sources/${created.json.source.id}`
+      );
+      assert.equal(fetchedSource.status, 200);
+      assert.equal(fetchedSource.json.source_reference, reference);
+      const fetchedSnapshot = await request(
+        server.baseUrl,
+        'GET',
+        `/api/v1/source_snapshots/${created.json.snapshot.id}`
+      );
+      assert.equal(fetchedSnapshot.status, 200);
+      assert.equal(fetchedSnapshot.json.captured_source.source_reference, reference);
+      assert.equal(fetchedSnapshot.json.raw_text, rawText);
+    }
+
+    const beforeBad = await server.api.db.query(
+      `SELECT
+         (SELECT count(*)::int FROM sources) AS sources,
+         (SELECT count(*)::int FROM source_snapshots) AS snapshots`
+    );
+    const badReferences = [
+      'token=abc',
+      'Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig',
+      'sk-proj-abc123',
+      'javascript:alert(1)',
+      'data:text/html,<script>alert(1)</script>',
+      'file:///etc/passwd',
+      'www.h.com/?token=x',
+      '角色=設定',
+      '角色?設定',
+      '角色&設定',
+      '角色%20設定',
+      '角色<設定>',
+      '角色；token=abc'
+    ];
+    for (const [index, reference] of badReferences.entries()) {
+      const title = `R1 安全反例 ${index}`;
+      const response = await request(server.baseUrl, 'POST', '/api/v1/sources', {
+        title,
+        category: 'official_skill',
+        provider: '柏毅',
+        source_reference: reference,
+        raw_text: '不應寫入'
+      });
+      assert.equal(response.status, 400, `${reference}: ${response.text}`);
+      assert.equal(response.json.error.code, 'validation_error');
+      assert.equal(response.json.error.details[0].field, 'source_reference');
+      assert.equal(response.json.error.details[0].code, 'invalid_url');
+    }
+    const afterBad = await server.api.db.query(
+      `SELECT
+         (SELECT count(*)::int FROM sources) AS sources,
+         (SELECT count(*)::int FROM source_snapshots) AS snapshots`
+    );
+    assert.deepEqual(afterBad.rows[0], beforeBad.rows[0]);
+    const badRows = await server.api.db.query(
+      "SELECT count(*)::int AS count FROM sources WHERE title LIKE 'R1 安全反例 %'"
+    );
+    assert.equal(badRows.rows[0].count, 0);
+  });
+
   it('rejects unparseable source_url or URL-like source_reference with 400 and writes nothing', async () => {
     const before = await server.api.db.query(
       `SELECT

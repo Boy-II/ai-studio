@@ -10,8 +10,14 @@ const SENSITIVE_QUERY_KEY_PATTERN =
 /** Conservative positive allowlists for raw query parameter names and values. */
 const SAFE_PARAM_KEY_PATTERN = /^[A-Za-z][A-Za-z0-9_-]{0,31}$/;
 const SAFE_PARAM_VALUE_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
-/** Conservative positive allowlist for non-URL plain source_reference text. */
-const SAFE_PLAIN_REFERENCE_PATTERN = /^[\p{L}\p{N}\p{M}\s._\-§:#()\[\]/]+$/u;
+/**
+ * Conservative positive allowlist for non-URL plain source_reference text.
+ * R1: allows common Traditional-Chinese fullwidth punctuation ONLY here (plain
+ * source_reference, never URL query params): ，。、：；「」『』《》〈〉（）！？—…・
+ * ASCII = ? & % < > and dangerous schemes remain excluded/rejected.
+ */
+const SAFE_PLAIN_REFERENCE_PATTERN =
+  /^[\p{L}\p{N}\p{M}\s._\-§:#()\[\]/，。、：；「」『』《》〈〉（）！？—…・]+$/u;
 
 const ALLOWED_URL_PROTOCOLS = new Set(['http:', 'https:']);
 const WHOLE_URI_PATTERN = /^[a-zA-Z][a-zA-Z0-9+.-]*:[^\s]*$/;
@@ -22,7 +28,8 @@ const BEARER_PATTERN = /\bBearer(?:\s+\S+)?/i;
 const TOKEN_LIKE_PATTERN =
   /(?:^|[^A-Za-z0-9])(?:sk|pk|rk|ghp|gho|xox[baprs])[-_][A-Za-z0-9_-]{2,}|eyJ[A-Za-z0-9_-]{8,}\b|[A-Fa-f0-9]{32,}/i;
 const SUSPICIOUS_WWW_PATTERN = /\bwww\.[A-Za-z0-9-]+/i;
-const ASSIGNMENT_PATTERN = /(?:^|[?&;\s,()[\]{}])([A-Za-z0-9_%+.-]+)\s*=/g;
+const ASSIGNMENT_PATTERN =
+  /(?:^|[?&;\s,()[\]{}，。、：；「」『』《》〈〉（）！？—…・])([A-Za-z0-9_%+.-]+)\s*=/g;
 
 function decodeRepeatedly(value: string, maxRounds = 3): string[] {
   const variants: string[] = [value];
@@ -164,9 +171,12 @@ export function sanitizeUrl(raw: string, field: string): string {
  *   unparseable/non-http(s) URLs or credential residue -> 400 invalid_url.
  * - Plain non-URL references are retained only if they pass a conservative
  *   positive character allowlist (Unicode letters/numbers/marks, whitespace,
- *   . _ - § : / # ( ) [ ], no '=', '?', '&', ';', '%', control, quotes...) and
- *   contain no Bearer/token/sk-like credential pattern, sensitive assignment
- *   (token=, www.h.com/?token=x), or dangerous scheme; otherwise 400 invalid_url.
+ *   . _ - § : / # ( ) [ ] plus common fullwidth punctuation
+ *   ，。、：；「」『』《》〈〉（）！？—…・; no '=', '?', '&', '%', '<', '>', ASCII ';',
+ *   control, quotes...) and contain no Bearer/token/sk-like credential pattern,
+ *   sensitive assignment (token=, www.h.com/?token=x), or dangerous scheme;
+ *   otherwise 400 invalid_url. Fullwidth punctuation is never added to the URL
+ *   query-name/value allowlists.
  */
 export function sanitizeSourceReference(raw: string, field = 'source_reference'): string {
   const trimmed = raw.trim();
